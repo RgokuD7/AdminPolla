@@ -24,7 +24,9 @@ import {
   Tooltip,
   Divider,
   Alert,
-  Collapse
+  Collapse,
+  Snackbar,
+  CircularProgress
 } from "@mui/material";
 import {
   Add as AddIcon,
@@ -62,9 +64,9 @@ import { UserService } from "@/services/firestore";
 interface TurnsViewProps { 
   participants: Participant[];
   settings: AppSettings;
-  onAddParticipant: (p: Participant) => void;
-  onUpdateParticipant: (p: Participant) => void;
-  onUpdateAllParticipants?: (ps: Participant[]) => void;
+  onAddParticipant: (p: Participant) => void | Promise<void>;
+  onUpdateParticipant: (p: Participant) => void | Promise<void>;
+  onUpdateAllParticipants?: (ps: Participant[]) => void | Promise<void>;
   onRemoveParticipant: (id: string) => void;
   onShuffle: () => void;
   onReorder: (from: number, to: number) => void;
@@ -108,6 +110,10 @@ const TurnsView: React.FC<TurnsViewProps> = ({
   const [menuAnchor, setMenuAnchor] = useState<{ el: HTMLElement; pid: string } | null>(null);
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [editingParticipant, setEditingParticipant] = useState<Participant | null>(null);
+  const [originalEditParticipant, setOriginalEditParticipant] = useState<Participant | null>(null);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [editError, setEditError] = useState("");
+  const [saveSnackbar, setSaveSnackbar] = useState("");
 
   // Calendar Turn Reorder State
   const [dateDialogOpen, setDateDialogOpen] = useState(false);
@@ -124,17 +130,19 @@ const TurnsView: React.FC<TurnsViewProps> = ({
   }, [participants]);
 
   // Detectar si este participante tiene otros turnos en la polla con el mismo nombre
+  // (usa los nombres originales al abrir el diálogo para que al renombrar no pierda la detección)
   const relatedTurnNumbers = useMemo(() => {
-    if (!editingParticipant) return [];
-    const targetNames = editingParticipant.members
+    const source = originalEditParticipant || editingParticipant;
+    if (!source) return [];
+    const targetNames = source.members
       .map(m => normalizeParticipantName(m.name))
       .filter(Boolean);
     if (targetNames.length === 0) return [];
     return participants
-      .filter(p => p.id !== editingParticipant.id && p.members.some(m => targetNames.includes(normalizeParticipantName(m.name))))
+      .filter(p => p.id !== source.id && p.members.some(m => targetNames.includes(normalizeParticipantName(m.name))))
       .map(p => p.turnNumber)
       .sort((a, b) => a - b);
-  }, [editingParticipant, participants]);
+  }, [originalEditParticipant, editingParticipant, participants]);
 
   const availableDates = useMemo(() => {
     const dates = [];
@@ -189,7 +197,19 @@ const TurnsView: React.FC<TurnsViewProps> = ({
   const handleEditClick = () => {
     const p = participants.find(p => p.id === menuAnchor?.pid);
     if (p) {
-      setEditingParticipant({ ...p });
+      const cloned: Participant = {
+        ...p,
+        members: p.members.map(m => ({ ...m }))
+      };
+      setEditingParticipant(cloned);
+      setOriginalEditParticipant({
+        ...p,
+        members: p.members.map(m => ({ ...m }))
+      });
+      setEditError("");
+      setUserSearchFeedback("");
+      setUserSearchEmail("");
+      setSyncAllMatchingTurns(true);
       setEditDialogOpen(true);
     }
     handleCloseMenu();
@@ -212,46 +232,82 @@ const TurnsView: React.FC<TurnsViewProps> = ({
     handleCloseMenu();
   };
 
-  const handleSaveEdit = () => {
-    if (editingParticipant) {
+  const handleSaveEdit = async () => {
+    if (!editingParticipant) return;
+
+    const cleanedMembers = editingParticipant.members.map(m => ({
+      ...m,
+      name: (m.name || "").trim(),
+      phone: (m.phone || "").trim(),
+      ...(m.bankDetails !== undefined ? { bankDetails: m.bankDetails.trim() } : {})
+    }));
+
+    if (cleanedMembers.some(m => !m.name)) {
+      setEditError("El nombre del integrante no puede quedar vacío.");
+      return;
+    }
+
+    const sanitizedEditing: Participant = {
+      ...editingParticipant,
+      members: cleanedMembers,
+      ...(editingParticipant.type === 'single'
+        ? {
+            userId: cleanedMembers[0]?.userId,
+            userEmail: cleanedMembers[0]?.userEmail
+          }
+        : {})
+    };
+
+    setIsSavingEdit(true);
+    setEditError("");
+
+    try {
+      const origMembers = originalEditParticipant?.members || sanitizedEditing.members;
       if (syncAllMatchingTurns && relatedTurnNumbers.length > 0 && onUpdateAllParticipants) {
-        // Actualizar todos los turnos que compartan el mismo nombre con la cuenta y datos asignados
-        const targetNames = editingParticipant.members
-          .map(m => normalizeParticipantName(m.name))
-          .filter(Boolean);
+        // Mapear cada nombre original normalizado -> datos actualizados del integrante
+        const updatesByOriginalName = new Map<string, typeof cleanedMembers[0]>();
+        origMembers.forEach((origM, idx) => {
+          const normOrig = normalizeParticipantName(origM.name);
+          const editedM = cleanedMembers[idx];
+          if (normOrig && editedM) {
+            updatesByOriginalName.set(normOrig, editedM);
+          }
+        });
 
         const updatedAll = participants.map(p => {
-          if (p.id === editingParticipant.id) return editingParticipant;
+          if (p.id === sanitizedEditing.id) return sanitizedEditing;
 
           if (p.type === 'shared') {
+            let changed = false;
             const updatedMembers = p.members.map(m => {
               const normM = normalizeParticipantName(m.name);
-              const matchedIdx = editingParticipant.members.findIndex(em => normalizeParticipantName(em.name) === normM);
-              if (matchedIdx >= 0) {
-                const em = editingParticipant.members[matchedIdx];
+              const em = updatesByOriginalName.get(normM);
+              if (em) {
+                changed = true;
                 return {
                   ...m,
+                  name: em.name,
                   userId: em.userId,
                   userEmail: em.userEmail,
                   phone: em.phone || m.phone,
-                  bankDetails: em.bankDetails || m.bankDetails
+                  bankDetails: em.bankDetails !== undefined && em.bankDetails !== "" ? em.bankDetails : m.bankDetails
                 };
               }
               return m;
             });
-            return { ...p, members: updatedMembers };
+            return changed ? { ...p, members: updatedMembers } : p;
           } else {
             const firstMember = p.members[0];
-            const normFirst = normalizeParticipantName(firstMember.name);
-            const isMatch = targetNames.includes(normFirst);
-            if (isMatch) {
-              const em = editingParticipant.members.find(m => normalizeParticipantName(m.name) === normFirst) || editingParticipant.members[0];
+            const normFirst = normalizeParticipantName(firstMember?.name);
+            const em = updatesByOriginalName.get(normFirst);
+            if (em) {
               const updatedMember = {
                 ...firstMember,
+                name: em.name,
                 userId: em.userId,
                 userEmail: em.userEmail,
                 phone: em.phone || firstMember.phone,
-                bankDetails: em.bankDetails || firstMember.bankDetails
+                bankDetails: em.bankDetails !== undefined && em.bankDetails !== "" ? em.bankDetails : firstMember.bankDetails
               };
               return {
                 ...p,
@@ -264,14 +320,22 @@ const TurnsView: React.FC<TurnsViewProps> = ({
           }
         });
 
-        onUpdateAllParticipants(updatedAll);
+        await onUpdateAllParticipants(updatedAll);
       } else {
-        onUpdateParticipant(editingParticipant);
+        await onUpdateParticipant(sanitizedEditing);
       }
+
       setEditDialogOpen(false);
       setEditingParticipant(null);
+      setOriginalEditParticipant(null);
       setUserSearchFeedback("");
       setUserSearchEmail("");
+      setSaveSnackbar("Cambios guardados correctamente");
+    } catch (err) {
+      console.error("Error guardando cambios del integrante:", err);
+      setEditError("No se pudieron guardar los cambios. Revisa tu conexión e intenta nuevamente.");
+    } finally {
+      setIsSavingEdit(false);
     }
   };
 
@@ -286,12 +350,23 @@ const TurnsView: React.FC<TurnsViewProps> = ({
     }
   };
 
+  const patchEditMember = (index: number, patch: Record<string, any>) => {
+    setEditError("");
+    setEditingParticipant(prev => {
+      if (!prev) return prev;
+      const newMembers = [...prev.members];
+      newMembers[index] = { ...newMembers[index], ...patch };
+      const next: Participant = { ...prev, members: newMembers };
+      if (prev.type === 'single' && index === 0) {
+        if ('userId' in patch) next.userId = patch.userId;
+        if ('userEmail' in patch) next.userEmail = patch.userEmail;
+      }
+      return next;
+    });
+  };
+
   const updateEditMember = (index: number, field: string, value: any) => {
-    if (editingParticipant) {
-      const newMembers = [...editingParticipant.members];
-      newMembers[index] = { ...newMembers[index], [field]: value };
-      setEditingParticipant({ ...editingParticipant, members: newMembers });
-    }
+    patchEditMember(index, { [field]: value });
   };
 
   const handleImportBulk = () => {
@@ -923,33 +998,41 @@ const TurnsView: React.FC<TurnsViewProps> = ({
       {/* ─── Diálogo: Editar Participante ─── */}
       <Dialog 
         open={editDialogOpen} 
-        onClose={() => setEditDialogOpen(false)} 
+        onClose={() => !isSavingEdit && setEditDialogOpen(false)} 
         fullWidth 
         maxWidth="xs" 
         PaperProps={{ sx: { borderRadius: 2.5, bgcolor: 'background.paper' } }}
       >
         <DialogTitle sx={{ fontWeight: 900, pt: 2.5 }}>Editar Integrante</DialogTitle>
         <DialogContent>
+          {editError && (
+            <Alert severity="error" sx={{ mb: 1.5, borderRadius: 1.5, fontSize: '0.8rem', fontWeight: 600 }}>
+              {editError}
+            </Alert>
+          )}
           <FormControlLabel 
             control={
               <Switch 
                 checked={editingParticipant?.type === 'shared'} 
+                disabled={isSavingEdit}
                 onChange={(e) => {
-                  if (!editingParticipant) return;
                   const isSharedChecked = e.target.checked;
-                  const newType = isSharedChecked ? 'shared' : 'single';
-                  let newMembers = [...editingParticipant.members];
-                  
-                  if (isSharedChecked && newMembers.length < 2) {
-                    newMembers.push({ name: '', phone: '', bankDetails: '', paymentHistory: {} });
-                  } else if (!isSharedChecked && newMembers.length > 1) {
-                    newMembers = [newMembers[0]];
-                  }
-                  
-                  setEditingParticipant({ 
-                    ...editingParticipant, 
-                    type: newType, 
-                    members: newMembers 
+                  setEditingParticipant(prev => {
+                    if (!prev) return prev;
+                    const newType = isSharedChecked ? 'shared' : 'single';
+                    let newMembers = [...prev.members];
+                    
+                    if (isSharedChecked && newMembers.length < 2) {
+                      newMembers.push({ name: '', phone: '', bankDetails: '', paymentHistory: {} });
+                    } else if (!isSharedChecked && newMembers.length > 1) {
+                      newMembers = [newMembers[0]];
+                    }
+                    
+                    return { 
+                      ...prev, 
+                      type: newType, 
+                      members: newMembers 
+                    };
                   });
                 }} 
                 color="secondary"
@@ -976,6 +1059,7 @@ const TurnsView: React.FC<TurnsViewProps> = ({
                   InputProps={{
                     startAdornment: <InputAdornment position="start"><PersonAddIcon sx={{ fontSize: 16, color: 'text.secondary' }} /></InputAdornment>,
                   }}
+                  inputProps={{ style: { fontSize: '16px' } }}
                 />
                 <TextField 
                   placeholder="WhatsApp (+569...)"
@@ -985,7 +1069,8 @@ const TurnsView: React.FC<TurnsViewProps> = ({
                   onChange={(e) => updateEditMember(i, 'phone', e.target.value)}
                   InputProps={{
                     startAdornment: <InputAdornment position="start"><WhatsAppIcon sx={{ fontSize: 16, color: 'secondary.main' }} /></InputAdornment>,
-                  }} 
+                  }}
+                  inputProps={{ style: { fontSize: '16px' } }}
                 />
                 <TextField 
                   label="Datos de transferencia"
@@ -1006,13 +1091,13 @@ const TurnsView: React.FC<TurnsViewProps> = ({
                 {/* Sección de Cuenta de Usuario vinculada */}
                 {m.userId || m.userEmail ? (
                   <Box sx={{ p: 1.25, bgcolor: 'surface.paid', borderRadius: 2, border: 1, borderColor: 'secondary.main', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                      <CheckCircleIcon sx={{ fontSize: 18, color: 'secondary.main' }} />
-                      <Box>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
+                      <CheckCircleIcon sx={{ fontSize: 18, color: 'secondary.main', flexShrink: 0 }} />
+                      <Box sx={{ minWidth: 0 }}>
                         <Typography variant="caption" sx={{ fontWeight: 800, color: 'secondary.main', display: 'block', fontSize: '0.65rem' }}>
                           CUENTA DE GOOGLE VINCULADA
                         </Typography>
-                        <Typography variant="body2" sx={{ fontWeight: 800, fontSize: '0.82rem', color: 'text.primary' }}>
+                        <Typography variant="body2" noWrap sx={{ fontWeight: 800, fontSize: '0.82rem', color: 'text.primary' }}>
                           {m.userEmail || `UID: ${m.userId?.slice(0, 8)}...`}
                         </Typography>
                       </Box>
@@ -1021,10 +1106,9 @@ const TurnsView: React.FC<TurnsViewProps> = ({
                       size="small"
                       color="error"
                       onClick={() => {
-                        updateEditMember(i, 'userId', undefined);
-                        updateEditMember(i, 'userEmail', undefined);
+                        patchEditMember(i, { userId: undefined, userEmail: undefined });
                       }}
-                      sx={{ fontWeight: 700, fontSize: '0.72rem' }}
+                      sx={{ fontWeight: 700, fontSize: '0.72rem', minHeight: 36 }}
                     >
                       Desvincular
                     </Button>
@@ -1056,21 +1140,19 @@ const TurnsView: React.FC<TurnsViewProps> = ({
                           const profile = await UserService.findUserByEmail(userSearchEmail);
                           setUserSearching(false);
                           if (profile) {
-                            updateEditMember(i, 'userId', profile.uid);
-                            updateEditMember(i, 'userEmail', profile.email);
-                            if (profile.bankDetails && !m.bankDetails) {
-                              updateEditMember(i, 'bankDetails', profile.bankDetails);
-                            }
-                            if (profile.phone && !m.phone) {
-                              updateEditMember(i, 'phone', profile.phone);
-                            }
+                            patchEditMember(i, {
+                              userId: profile.uid,
+                              userEmail: profile.email,
+                              ...(profile.bankDetails && !m.bankDetails ? { bankDetails: profile.bankDetails } : {}),
+                              ...(profile.phone && !m.phone ? { phone: profile.phone } : {})
+                            });
                             setUserSearchFeedback(`✅ Usuario asociado: ${profile.displayName}`);
                             setUserSearchEmail("");
                           } else {
                             setUserSearchFeedback("No se encontró usuario registrado con ese email.");
                           }
                         }}
-                        sx={{ fontWeight: 700, minHeight: 38, whiteSpace: 'nowrap', borderRadius: 1.5, borderColor: 'divider' }}
+                        sx={{ fontWeight: 700, minHeight: 40, whiteSpace: 'nowrap', borderRadius: 1.5, borderColor: 'divider' }}
                       >
                         {userSearching ? "..." : "Asociar"}
                       </Button>
@@ -1094,7 +1176,7 @@ const TurnsView: React.FC<TurnsViewProps> = ({
                   💡 ESTE INTEGRANTE TIENE MÁS DE UN NÚMERO
                 </Typography>
                 <Typography variant="body2" sx={{ fontSize: '0.82rem', fontWeight: 600, mt: 0.25, color: 'text.primary' }}>
-                  {editingParticipant?.members[0]?.name} también participa en el Turno #{relatedTurnNumbers.join(', #')}.
+                  {originalEditParticipant?.members[0]?.name || editingParticipant?.members[0]?.name} también participa en el Turno #{relatedTurnNumbers.join(', #')}.
                 </Typography>
                 <FormControlLabel
                   control={
@@ -1102,11 +1184,12 @@ const TurnsView: React.FC<TurnsViewProps> = ({
                       checked={syncAllMatchingTurns}
                       onChange={(e) => setSyncAllMatchingTurns(e.target.checked)}
                       color="secondary"
+                      disabled={isSavingEdit}
                     />
                   }
                   label={
                     <Typography variant="body2" sx={{ fontWeight: 800, fontSize: '0.82rem', color: 'text.primary' }}>
-                      Asignar esta cuenta y datos bancarios a todos sus números
+                      Aplicar cambios (nombre, cuenta y datos) a todos sus números
                     </Typography>
                   }
                   sx={{ mt: 0.5, display: 'block' }}
@@ -1116,8 +1199,19 @@ const TurnsView: React.FC<TurnsViewProps> = ({
           </Stack>
         </DialogContent>
         <DialogActions sx={{ p: 2 }}>
-          <Button onClick={() => setEditDialogOpen(false)} color="inherit" sx={{ fontWeight: 700 }}>Cancelar</Button>
-          <Button variant="contained" color="secondary" onClick={handleSaveEdit} sx={{ fontWeight: 700 }}>Guardar</Button>
+          <Button onClick={() => setEditDialogOpen(false)} disabled={isSavingEdit} color="inherit" sx={{ fontWeight: 700, minHeight: 48 }}>
+            Cancelar
+          </Button>
+          <Button
+            variant="contained"
+            color="secondary"
+            onClick={handleSaveEdit}
+            disabled={isSavingEdit}
+            startIcon={isSavingEdit ? <CircularProgress size={16} color="inherit" /> : undefined}
+            sx={{ fontWeight: 800, minHeight: 48, px: 2.5, borderRadius: 2 }}
+          >
+            {isSavingEdit ? "Guardando..." : "Guardar"}
+          </Button>
         </DialogActions>
       </Dialog>
 
@@ -1177,6 +1271,19 @@ const TurnsView: React.FC<TurnsViewProps> = ({
           </Button>
         </DialogActions>
       </Dialog>
+
+      {/* Snackbar de confirmación al editar */}
+      <Snackbar
+        open={!!saveSnackbar}
+        autoHideDuration={2500}
+        onClose={() => setSaveSnackbar("")}
+        anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
+        sx={{ bottom: { xs: 80, sm: 80 } }}
+      >
+        <Alert severity="success" sx={{ borderRadius: 2, fontWeight: 700 }}>
+          {saveSnackbar}
+        </Alert>
+      </Snackbar>
     </Container>
   );
 };

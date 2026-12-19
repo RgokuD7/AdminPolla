@@ -168,6 +168,7 @@ const App = () => {
       await PollaService.updateParticipants(activeGroupId, newParticipants);
     } catch (e) {
       console.error("Error actualizando participantes:", e);
+      throw e;
     }
   };
   
