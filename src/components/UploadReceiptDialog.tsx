@@ -36,6 +36,7 @@ interface UploadReceiptDialogProps {
   recipientName: string;
   recipientBankDetails?: string;
   memberIndex?: number;
+  extraSlots?: { participantId: string; memberIndex?: number }[];
   onSuccess?: () => void;
 }
 
@@ -50,6 +51,7 @@ export const UploadReceiptDialog: React.FC<UploadReceiptDialogProps> = ({
   recipientName,
   recipientBankDetails,
   memberIndex,
+  extraSlots,
   onSuccess
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -99,14 +101,15 @@ export const UploadReceiptDialog: React.FC<UploadReceiptDialogProps> = ({
         selectedFile
       );
 
-      // 2. Registrar en Firestore como 'in_review'
+      // 2. Registrar en Firestore como 'in_review' (cubriendo todos los turnos del usuario si tiene varios números)
       await PollaService.submitReceipt(
         pollaId,
         participantId,
         turnNumber,
         downloadUrl,
         quotaAmount,
-        memberIndex
+        memberIndex,
+        extraSlots
       );
 
       if (onSuccess) onSuccess();

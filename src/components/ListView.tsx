@@ -119,6 +119,7 @@ const ListView: React.FC<ListViewProps> = ({
     recipientName: string;
     recipientBankDetails?: string;
     memberIndex?: number;
+    extraSlots?: { participantId: string; memberIndex?: number }[];
   } | null>(null);
   const { themePreference, effectiveMode, toggleNextMode } = useThemeMode();
   
@@ -567,37 +568,51 @@ const ListView: React.FC<ListViewProps> = ({
               let myMemberName = "";
               let myReceipt: any = null;
               let myQuota = group.settings.quotaAmount;
+              let myPrimaryParticipant = myParticipant;
+              const myExtraSlots: { participantId: string; memberIndex?: number }[] = [];
 
               if (myParticipants.length > 0) {
-                // Sumar cuotas totales de todos los números que tenga el usuario
-                myQuota = myParticipants.reduce((acc, p) => {
+                const mySlots: { p: typeof myParticipant; memberIndex?: number; name: string; isPaid: boolean; receipt: any; quota: number }[] = [];
+                myParticipants.forEach(p => {
                   if (p.type === 'shared') {
-                    const mCount = p.members.length || 2;
-                    return acc + Math.floor(group.settings.quotaAmount / mCount);
+                    p.members.forEach((m, idx) => {
+                      if (m.userId === currentUser?.uid) {
+                        mySlots.push({
+                          p,
+                          memberIndex: idx,
+                          name: m.name,
+                          isPaid: m.paymentHistory?.[currentTurn] || false,
+                          receipt: m.paymentReceipts?.[currentTurn],
+                          quota: Math.floor(group.settings.quotaAmount / (p.members.length || 2))
+                        });
+                      }
+                    });
+                  } else {
+                    mySlots.push({
+                      p,
+                      memberIndex: undefined,
+                      name: p.members[0]?.name || "Participante",
+                      isPaid: p.paymentHistory?.[currentTurn] || false,
+                      receipt: p.paymentReceipts?.[currentTurn],
+                      quota: group.settings.quotaAmount
+                    });
                   }
-                  return acc + group.settings.quotaAmount;
-                }, 0);
-
-                // ¿Están pagados todos sus turnos en este turno actual?
-                isMyTurnPaid = myParticipants.every(p => {
-                  if (p.type === 'shared') {
-                    const m = p.members.find(mem => mem.userId === currentUser?.uid);
-                    return m?.paymentHistory?.[currentTurn] || false;
-                  }
-                  return p.paymentHistory?.[currentTurn] || false;
                 });
 
-                if (myParticipant.type === 'shared') {
-                  const mIdx = myParticipant.members.findIndex(m => m.userId === currentUser?.uid);
-                  if (mIdx >= 0) {
-                    myMemberIndex = mIdx;
-                    myMemberName = myParticipant.members[mIdx].name;
-                    myReceipt = myParticipant.members[mIdx].paymentReceipts?.[currentTurn];
-                  }
-                } else {
-                  myMemberName = myParticipant.members[0]?.name || "Participante";
-                  myReceipt = myParticipant.paymentReceipts?.[currentTurn];
+                const unpaidSlots = mySlots.filter(s => !s.isPaid);
+                const activeSlot = unpaidSlots[0] || mySlots[0];
+                isMyTurnPaid = unpaidSlots.length === 0;
+                myQuota = (unpaidSlots.length > 0 ? unpaidSlots : mySlots).reduce((acc, s) => acc + s.quota, 0);
+
+                if (activeSlot) {
+                  myPrimaryParticipant = activeSlot.p;
+                  myMemberIndex = activeSlot.memberIndex;
+                  myMemberName = activeSlot.name;
+                  myReceipt = activeSlot.receipt;
                 }
+                unpaidSlots.slice(1).forEach(s => {
+                  myExtraSlots.push({ participantId: s.p.id, memberIndex: s.memberIndex });
+                });
               }
 
               return (
@@ -772,12 +787,13 @@ const ListView: React.FC<ListViewProps> = ({
                                 open: true,
                                 pollaId: group.id,
                                 turnNumber: currentTurn,
-                                participantId: myParticipant.id,
+                                participantId: myPrimaryParticipant.id,
                                 participantName: myMemberName,
                                 quotaAmount: myQuota,
                                 recipientName,
                                 recipientBankDetails: recipientBank,
-                                memberIndex: myMemberIndex
+                                memberIndex: myMemberIndex,
+                                extraSlots: myExtraSlots
                               });
                             }}
                             sx={{ fontWeight: 800, fontSize: '0.75rem', borderRadius: 1.5, minHeight: 36 }}
@@ -798,12 +814,13 @@ const ListView: React.FC<ListViewProps> = ({
                               open: true,
                               pollaId: group.id,
                               turnNumber: currentTurn,
-                              participantId: myParticipant.id,
+                              participantId: myPrimaryParticipant.id,
                               participantName: myMemberName,
                               quotaAmount: myQuota,
                               recipientName,
                               recipientBankDetails: recipientBank,
-                              memberIndex: myMemberIndex
+                              memberIndex: myMemberIndex,
+                              extraSlots: myExtraSlots
                             });
                           }}
                           sx={{
@@ -1071,6 +1088,7 @@ const ListView: React.FC<ListViewProps> = ({
           recipientName={uploadModal.recipientName}
           recipientBankDetails={uploadModal.recipientBankDetails}
           memberIndex={uploadModal.memberIndex}
+          extraSlots={uploadModal.extraSlots}
           onSuccess={() => {
             setCopyFeedback("¡Comprobante enviado exitosamente! Quedó en revisión.");
           }}

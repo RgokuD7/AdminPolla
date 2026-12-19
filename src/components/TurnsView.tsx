@@ -54,7 +54,8 @@ import {
   calculatePaymentDate, 
   formatDateReadable, 
   formatDateFull, 
-  getParticipantName 
+  getParticipantName,
+  normalizeParticipantName
 } from "@/utils/helpers";
 import { UserService } from "@/services/firestore";
 
@@ -126,11 +127,11 @@ const TurnsView: React.FC<TurnsViewProps> = ({
   const relatedTurnNumbers = useMemo(() => {
     if (!editingParticipant) return [];
     const targetNames = editingParticipant.members
-      .map(m => m.name.trim().toLowerCase())
+      .map(m => normalizeParticipantName(m.name))
       .filter(Boolean);
     if (targetNames.length === 0) return [];
     return participants
-      .filter(p => p.id !== editingParticipant.id && p.members.some(m => targetNames.includes(m.name.trim().toLowerCase())))
+      .filter(p => p.id !== editingParticipant.id && p.members.some(m => targetNames.includes(normalizeParticipantName(m.name))))
       .map(p => p.turnNumber)
       .sort((a, b) => a - b);
   }, [editingParticipant, participants]);
@@ -216,7 +217,7 @@ const TurnsView: React.FC<TurnsViewProps> = ({
       if (syncAllMatchingTurns && relatedTurnNumbers.length > 0 && onUpdateAllParticipants) {
         // Actualizar todos los turnos que compartan el mismo nombre con la cuenta y datos asignados
         const targetNames = editingParticipant.members
-          .map(m => m.name.trim().toLowerCase())
+          .map(m => normalizeParticipantName(m.name))
           .filter(Boolean);
 
         const updatedAll = participants.map(p => {
@@ -224,7 +225,8 @@ const TurnsView: React.FC<TurnsViewProps> = ({
 
           if (p.type === 'shared') {
             const updatedMembers = p.members.map(m => {
-              const matchedIdx = editingParticipant.members.findIndex(em => em.name.trim().toLowerCase() === m.name.trim().toLowerCase());
+              const normM = normalizeParticipantName(m.name);
+              const matchedIdx = editingParticipant.members.findIndex(em => normalizeParticipantName(em.name) === normM);
               if (matchedIdx >= 0) {
                 const em = editingParticipant.members[matchedIdx];
                 return {
@@ -240,9 +242,10 @@ const TurnsView: React.FC<TurnsViewProps> = ({
             return { ...p, members: updatedMembers };
           } else {
             const firstMember = p.members[0];
-            const isMatch = targetNames.includes(firstMember.name.trim().toLowerCase());
+            const normFirst = normalizeParticipantName(firstMember.name);
+            const isMatch = targetNames.includes(normFirst);
             if (isMatch) {
-              const em = editingParticipant.members[0];
+              const em = editingParticipant.members.find(m => normalizeParticipantName(m.name) === normFirst) || editingParticipant.members[0];
               const updatedMember = {
                 ...firstMember,
                 userId: em.userId,

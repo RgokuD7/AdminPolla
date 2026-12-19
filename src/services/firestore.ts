@@ -14,6 +14,7 @@ import {
 } from "firebase/firestore";
 import { db } from "../firebase";
 import { PollaGroup, AppSettings, Participant, UserProfile, PollaAdminInfo, LinkRequest } from "../types";
+import { normalizeParticipantName } from "../utils/helpers";
 
 // Colecciones en Firestore
 const POLLAS_COLLECTION = "pollas";
@@ -386,20 +387,20 @@ export const PollaService = {
           ? targetP.members[memberIndex]?.name
           : targetP.members[0]?.name
       ) || "Participante";
-      const normalizedTarget = rawTargetName.trim().toLowerCase();
+      const normalizedTarget = normalizeParticipantName(rawTargetName);
 
-      // Detectar turnos adicionales del mismo integrante
+      // Detectar turnos adicionales del mismo integrante (insensible a tildes/mayúsculas/espacios)
       const relatedTurns: number[] = [];
       if (normalizedTarget) {
         participants.forEach(p => {
           if (p.type === 'shared') {
             p.members.forEach(m => {
-              if (m.name.trim().toLowerCase() === normalizedTarget && !relatedTurns.includes(p.turnNumber)) {
+              if (normalizeParticipantName(m.name) === normalizedTarget && !relatedTurns.includes(p.turnNumber)) {
                 relatedTurns.push(p.turnNumber);
               }
             });
           } else {
-            const firstName = p.members?.[0]?.name?.trim().toLowerCase() || "";
+            const firstName = normalizeParticipantName(p.members?.[0]?.name);
             if (firstName === normalizedTarget && !relatedTurns.includes(p.turnNumber)) {
               relatedTurns.push(p.turnNumber);
             }
@@ -576,23 +577,23 @@ export const PollaService = {
       const targetP = participants.find(p => p.id === participantId);
       if (!targetP) throw new Error("Participante no encontrado");
 
-      const targetName = (
+      const targetName = normalizeParticipantName(
         typeof memberIndex === 'number'
           ? targetP.members[memberIndex]?.name
           : targetP.members[0]?.name
-      )?.trim().toLowerCase() || "";
+      );
 
       const linkedTurns: number[] = [];
       const cleanEmail = (user.email || "").trim().toLowerCase();
 
-      // 2. Mapear y asignar a este turno y a todos los que tengan el mismo nombre
+      // 2. Mapear y asignar a este turno y a todos los que tengan el mismo nombre (normalizado)
       const updatedParticipants = participants.map(p => {
         const isExactTarget = p.id === participantId;
 
         if (p.type === 'shared') {
           const updatedMembers = p.members.map((m, idx) => {
             const isMatch = (isExactTarget && idx === memberIndex) ||
-              (linkAllMatching && targetName && m.name.trim().toLowerCase() === targetName);
+              (linkAllMatching && targetName && normalizeParticipantName(m.name) === targetName);
 
             if (isMatch) {
               if (!linkedTurns.includes(p.turnNumber)) linkedTurns.push(p.turnNumber);
@@ -611,7 +612,7 @@ export const PollaService = {
         } else {
           const firstMember = p.members?.[0] || { name: user.name || 'Participante', phone: '', paymentHistory: {} };
           const isMatch = isExactTarget ||
-            (linkAllMatching && targetName && firstMember.name.trim().toLowerCase() === targetName);
+            (linkAllMatching && targetName && normalizeParticipantName(firstMember.name) === targetName);
 
           if (isMatch) {
             if (!linkedTurns.includes(p.turnNumber)) linkedTurns.push(p.turnNumber);
@@ -650,7 +651,7 @@ export const PollaService = {
   },
 
   /**
-   * Registra el envío de un comprobante de pago para un turno
+   * Registra el envío de un comprobante de pago para un turno (soporta cubrir varios números del mismo usuario en 1 comprobante)
    */
   submitReceipt: async (
     pollaId: string,
@@ -658,7 +659,8 @@ export const PollaService = {
     turnNumber: number,
     receiptUrl: string,
     amountReported: number,
-    memberIndex?: number
+    memberIndex?: number,
+    extraSlots?: { participantId: string; memberIndex?: number }[]
   ): Promise<void> => {
     try {
       const pollaRef = doc(db, POLLAS_COLLECTION, pollaId);
@@ -667,20 +669,35 @@ export const PollaService = {
 
       const data = snap.data();
       const participants: Participant[] = data.participants || [];
+      const allSlots = [
+        { participantId, memberIndex },
+        ...(extraSlots || [])
+      ];
+
+      const newReceipt = {
+        status: 'in_review' as const,
+        receiptUrl,
+        submittedAt: Date.now(),
+        amountReported
+      };
 
       const updatedParticipants = participants.map(p => {
-        if (p.id !== participantId) return p;
+        const matchingSlots = allSlots.filter(s => s.participantId === p.id);
+        if (matchingSlots.length === 0) return p;
 
-        const newReceipt = {
-          status: 'in_review' as const,
-          receiptUrl,
-          submittedAt: Date.now(),
-          amountReported
-        };
-
-        if (p.type === 'shared' && typeof memberIndex === 'number') {
+        if (p.type === 'shared') {
+          const targetIndices = new Set(
+            matchingSlots
+              .map(s => s.memberIndex)
+              .filter((idx): idx is number => typeof idx === 'number')
+          );
+          if (targetIndices.size === 0) {
+            const pReceipts = { ...(p.paymentReceipts || {}) };
+            pReceipts[turnNumber] = newReceipt;
+            return { ...p, paymentReceipts: pReceipts };
+          }
           const updatedMembers = p.members.map((m, idx) => {
-            if (idx === memberIndex) {
+            if (targetIndices.has(idx)) {
               const mReceipts = { ...(m.paymentReceipts || {}) };
               mReceipts[turnNumber] = newReceipt;
               return { ...m, paymentReceipts: mReceipts };
@@ -709,6 +726,7 @@ export const PollaService = {
 
   /**
    * Aprueba un comprobante de pago y marca el turno como pagado
+   * (si el comprobante cubre varios turnos del mismo usuario con el mismo receiptUrl, los aprueba todos juntos)
    */
   approveReceipt: async (
     pollaId: string,
@@ -724,12 +742,26 @@ export const PollaService = {
       const data = snap.data();
       const participants: Participant[] = data.participants || [];
 
-      const updatedParticipants = participants.map(p => {
-        if (p.id !== participantId) return p;
+      // Identificar el receiptUrl objetivo para aprobar juntos todos los números cubiertos por el mismo comprobante
+      const originP = participants.find(p => p.id === participantId);
+      const sharedReceiptUrl = originP
+        ? (originP.type === 'shared' && typeof memberIndex === 'number'
+            ? originP.members[memberIndex]?.paymentReceipts?.[turnNumber]?.receiptUrl
+            : originP.paymentReceipts?.[turnNumber]?.receiptUrl)
+        : undefined;
 
-        if (p.type === 'shared' && typeof memberIndex === 'number') {
+      const confirmedAt = Date.now();
+
+      const updatedParticipants = participants.map(p => {
+        if (p.type === 'shared') {
+          let changed = false;
           const updatedMembers = p.members.map((m, idx) => {
-            if (idx === memberIndex) {
+            const isExact = p.id === participantId && idx === memberIndex;
+            const mReceipt = m.paymentReceipts?.[turnNumber];
+            const isSameReceipt = Boolean(sharedReceiptUrl && mReceipt?.receiptUrl === sharedReceiptUrl && mReceipt.status === 'in_review');
+
+            if (isExact || isSameReceipt) {
+              changed = true;
               const mHistory = { ...(m.paymentHistory || {}) };
               mHistory[turnNumber] = true;
               const mReceipts = { ...(m.paymentReceipts || {}) };
@@ -737,7 +769,7 @@ export const PollaService = {
                 mReceipts[turnNumber] = {
                   ...mReceipts[turnNumber],
                   status: 'confirmed',
-                  confirmedAt: Date.now()
+                  confirmedAt
                 };
               }
               return { ...m, paymentHistory: mHistory, paymentReceipts: mReceipts };
@@ -745,21 +777,29 @@ export const PollaService = {
             return m;
           });
 
+          if (!changed) return p;
+
           const allPaid = updatedMembers.every(m => m.paymentHistory?.[turnNumber]);
           const pHistory = { ...(p.paymentHistory || {}) };
           pHistory[turnNumber] = allPaid;
 
           const pReceipts = { ...(p.paymentReceipts || {}) };
-          if (pReceipts[turnNumber]) {
+          if (pReceipts[turnNumber] && (!sharedReceiptUrl || pReceipts[turnNumber].receiptUrl === sharedReceiptUrl)) {
             pReceipts[turnNumber] = {
               ...pReceipts[turnNumber],
               status: 'confirmed',
-              confirmedAt: Date.now()
+              confirmedAt
             };
           }
 
           return { ...p, members: updatedMembers, paymentHistory: pHistory, paymentReceipts: pReceipts };
         } else {
+          const isExact = p.id === participantId;
+          const pReceipt = p.paymentReceipts?.[turnNumber];
+          const isSameReceipt = Boolean(sharedReceiptUrl && pReceipt?.receiptUrl === sharedReceiptUrl && pReceipt.status === 'in_review');
+
+          if (!isExact && !isSameReceipt) return p;
+
           const pHistory = { ...(p.paymentHistory || {}) };
           pHistory[turnNumber] = true;
 
@@ -768,7 +808,7 @@ export const PollaService = {
             pReceipts[turnNumber] = {
               ...pReceipts[turnNumber],
               status: 'confirmed',
-              confirmedAt: Date.now()
+              confirmedAt
             };
           }
 
@@ -788,6 +828,7 @@ export const PollaService = {
 
   /**
    * Rechaza un comprobante de pago indicando el motivo
+   * (si el comprobante cubre varios turnos del mismo usuario con el mismo receiptUrl, los rechaza todos juntos)
    */
   rejectReceipt: async (
     pollaId: string,
@@ -804,12 +845,23 @@ export const PollaService = {
       const data = snap.data();
       const participants: Participant[] = data.participants || [];
 
-      const updatedParticipants = participants.map(p => {
-        if (p.id !== participantId) return p;
+      const originP = participants.find(p => p.id === participantId);
+      const sharedReceiptUrl = originP
+        ? (originP.type === 'shared' && typeof memberIndex === 'number'
+            ? originP.members[memberIndex]?.paymentReceipts?.[turnNumber]?.receiptUrl
+            : originP.paymentReceipts?.[turnNumber]?.receiptUrl)
+        : undefined;
 
-        if (p.type === 'shared' && typeof memberIndex === 'number') {
+      const updatedParticipants = participants.map(p => {
+        if (p.type === 'shared') {
+          let changed = false;
           const updatedMembers = p.members.map((m, idx) => {
-            if (idx === memberIndex) {
+            const isExact = p.id === participantId && idx === memberIndex;
+            const mReceipt = m.paymentReceipts?.[turnNumber];
+            const isSameReceipt = Boolean(sharedReceiptUrl && mReceipt?.receiptUrl === sharedReceiptUrl && mReceipt.status === 'in_review');
+
+            if (isExact || isSameReceipt) {
+              changed = true;
               const mReceipts = { ...(m.paymentReceipts || {}) };
               if (mReceipts[turnNumber]) {
                 mReceipts[turnNumber] = {
@@ -823,8 +875,10 @@ export const PollaService = {
             return m;
           });
 
+          if (!changed) return p;
+
           const pReceipts = { ...(p.paymentReceipts || {}) };
-          if (pReceipts[turnNumber]) {
+          if (pReceipts[turnNumber] && (!sharedReceiptUrl || pReceipts[turnNumber].receiptUrl === sharedReceiptUrl)) {
             pReceipts[turnNumber] = {
               ...pReceipts[turnNumber],
               status: 'rejected',
@@ -834,6 +888,12 @@ export const PollaService = {
 
           return { ...p, members: updatedMembers, paymentReceipts: pReceipts };
         } else {
+          const isExact = p.id === participantId;
+          const pReceipt = p.paymentReceipts?.[turnNumber];
+          const isSameReceipt = Boolean(sharedReceiptUrl && pReceipt?.receiptUrl === sharedReceiptUrl && pReceipt.status === 'in_review');
+
+          if (!isExact && !isSameReceipt) return p;
+
           const pReceipts = { ...(p.paymentReceipts || {}) };
           if (pReceipts[turnNumber]) {
             pReceipts[turnNumber] = {

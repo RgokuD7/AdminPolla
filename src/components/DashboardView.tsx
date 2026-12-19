@@ -147,20 +147,25 @@ const DashboardView: React.FC<DashboardViewProps> = ({
     return p.members[memberIndex]?.paymentHistory?.[turn] ?? false; 
   };
 
-  // Comprobantes pendientes de revisión para el Administrador
+  // Comprobantes pendientes de revisión para el Administrador (deduplicados si 1 comprobante cubre varios turnos)
   const pendingReceipts = useMemo(() => {
     const list: { p: Participant; memberIndex?: number; receipt: PaymentReceipt }[] = [];
+    const seenUrls = new Set<string>();
     participants.forEach(p => {
       if (p.type === 'shared') {
         p.members.forEach((m, idx) => {
           const r = m.paymentReceipts?.[settings.currentTurn];
           if (r && r.status === 'in_review' && !isSharedMemberPaid(p, idx, settings.currentTurn)) {
+            if (r.receiptUrl && seenUrls.has(r.receiptUrl)) return;
+            if (r.receiptUrl) seenUrls.add(r.receiptUrl);
             list.push({ p, memberIndex: idx, receipt: r });
           }
         });
       } else {
         const r = p.paymentReceipts?.[settings.currentTurn];
         if (r && r.status === 'in_review' && !isParticipantPaid(p, settings.currentTurn)) {
+          if (r.receiptUrl && seenUrls.has(r.receiptUrl)) return;
+          if (r.receiptUrl) seenUrls.add(r.receiptUrl);
           list.push({ p, memberIndex: undefined, receipt: r });
         }
       }
@@ -168,40 +173,59 @@ const DashboardView: React.FC<DashboardViewProps> = ({
     return list;
   }, [participants, settings.currentTurn]);
 
-  // Participante del usuario actual (si es participante)
+  // Participante del usuario actual (Soporte Multi-Turno: consolida todos sus números)
   const myParticipantInfo = useMemo(() => {
     if (!currentUserId) return null;
-    const p = participants.find(part => 
-      part.userId === currentUserId || 
-      part.members.some(m => m.userId === currentUserId)
-    );
-    if (!p) return null;
+    const mySlots: { participant: Participant; memberIndex?: number; isPaid: boolean; receipt?: PaymentReceipt; quota: number }[] = [];
 
-    let memberIndex: number | undefined = undefined;
-    let isPaid = false;
-    let receipt: PaymentReceipt | undefined = undefined;
-    let quota = settings.quotaAmount;
-
-    if (p.type === 'shared') {
-      const idx = p.members.findIndex(m => m.userId === currentUserId);
-      if (idx >= 0) {
-        memberIndex = idx;
-        isPaid = isSharedMemberPaid(p, idx, settings.currentTurn);
-        receipt = p.members[idx]?.paymentReceipts?.[settings.currentTurn];
-        quota = Math.floor(settings.quotaAmount / (p.members.length || 2));
+    participants.forEach(part => {
+      if (part.type === 'shared') {
+        part.members.forEach((m, idx) => {
+          if (m.userId === currentUserId) {
+            mySlots.push({
+              participant: part,
+              memberIndex: idx,
+              isPaid: isSharedMemberPaid(part, idx, settings.currentTurn),
+              receipt: m.paymentReceipts?.[settings.currentTurn],
+              quota: Math.floor(settings.quotaAmount / (part.members.length || 2))
+            });
+          }
+        });
+      } else if (part.userId === currentUserId || part.members[0]?.userId === currentUserId) {
+        mySlots.push({
+          participant: part,
+          memberIndex: undefined,
+          isPaid: isParticipantPaid(part, settings.currentTurn),
+          receipt: part.paymentReceipts?.[settings.currentTurn],
+          quota: settings.quotaAmount
+        });
       }
-    } else {
-      isPaid = isParticipantPaid(p, settings.currentTurn);
-      receipt = p.paymentReceipts?.[settings.currentTurn];
-    }
+    });
+
+    if (mySlots.length === 0) return null;
+
+    const unpaidSlots = mySlots.filter(s => !s.isPaid);
+    const primarySlot = unpaidSlots[0] || mySlots[0];
+    const extraSlots = unpaidSlots.slice(1).map(s => ({
+      participantId: s.participant.id,
+      memberIndex: s.memberIndex
+    }));
+
+    const totalQuota = unpaidSlots.length > 0
+      ? unpaidSlots.reduce((sum, s) => sum + s.quota, 0)
+      : mySlots.reduce((sum, s) => sum + s.quota, 0);
+
+    const turnNumbers = Array.from(new Set(mySlots.map(s => s.participant.turnNumber))).sort((a, b) => a - b);
 
     return {
-      participant: p,
-      memberIndex,
-      isPaid,
-      receipt,
-      quota,
-      isRecipient: p.turnNumber === settings.currentTurn
+      participant: primarySlot.participant,
+      memberIndex: primarySlot.memberIndex,
+      extraSlots,
+      turnNumbers,
+      isPaid: unpaidSlots.length === 0,
+      receipt: primarySlot.receipt,
+      quota: totalQuota,
+      isRecipient: turnNumbers.includes(settings.currentTurn)
     };
   }, [participants, currentUserId, settings.currentTurn, settings.quotaAmount]);
 
@@ -883,7 +907,9 @@ ${pendingListFormatted ? `\n⚠️ *Regularizar a la brevedad.*` : ""}
               <Stack direction="row" justifyContent="space-between" alignItems="center">
                 <Box>
                   <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, fontSize: '0.68rem' }}>
-                    TU CUOTA EN ESTE TURNO (#{settings.currentTurn})
+                    {myParticipantInfo.turnNumbers.length > 1
+                      ? `TU CUOTA TOTAL (${myParticipantInfo.turnNumbers.length} NÚMEROS: #${myParticipantInfo.turnNumbers.join(', #')})`
+                      : `TU CUOTA EN ESTE TURNO (#${settings.currentTurn})`}
                   </Typography>
                   <Typography variant="h6" sx={{ fontWeight: 900, color: 'text.primary', lineHeight: 1.1 }}>
                     {formatCurrency(myParticipantInfo.quota)}
@@ -1491,6 +1517,7 @@ ${pendingListFormatted ? `\n⚠️ *Regularizar a la brevedad.*` : ""}
             stats.recipient?.members?.[0]?.bankDetails
           }
           memberIndex={myParticipantInfo.memberIndex}
+          extraSlots={myParticipantInfo.extraSlots}
           onSuccess={() => {
             setSnackbar({ open: true, message: "¡Comprobante enviado exitosamente! Quedó en revisión.", pid: "" });
           }}

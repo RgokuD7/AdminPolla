@@ -3,7 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db, auth, onAuthStateChanged, loginWithGoogle, User } from '@/firebase';
 import { PollaGroup, UserProfile, LinkRequest } from '@/types';
-import { calculatePaymentDate, formatDateReadable, getParticipantName, formatCurrency } from '@/utils/helpers';
+import { calculatePaymentDate, formatDateReadable, getParticipantName, formatCurrency, normalizeParticipantName } from '@/utils/helpers';
 import { 
   Box, 
   Container, 
@@ -280,6 +280,77 @@ const PublicTurnsView = () => {
 
   const { settings, participants } = group;
   const sortedParticipants = [...participants].sort((a, b) => a.turnNumber - b.turnNumber);
+
+  // Agrupar integrantes únicos por nombre normalizado para que quien tiene varios números
+  // aparezca una sola vez mostrando todos sus turnos (ej. "Pedro — Turnos #2, #8")
+  const groupedLinkOptions = (() => {
+    const byKey = new Map<string, {
+      key: string;
+      displayName: string;
+      firstSlot: { participantId: string; memberIndex?: number };
+      turns: { turnNumber: number; isShared: boolean }[];
+      allLinkedToOther: boolean;
+      anyLinkedToOther: boolean;
+    }>();
+
+    sortedParticipants.forEach((p) => {
+      if (p.type === 'shared') {
+        p.members.forEach((m, idx) => {
+          const displayName = (m.name || `Miembro ${idx + 1}`).trim();
+          const norm = normalizeParticipantName(displayName) || `${p.id}_${idx}`;
+          const linkedToOther = Boolean(m.userId && m.userId !== authUser?.uid);
+          const existing = byKey.get(norm);
+          if (existing) {
+            if (!existing.turns.some(t => t.turnNumber === p.turnNumber && t.isShared)) {
+              existing.turns.push({ turnNumber: p.turnNumber, isShared: true });
+            }
+            const wasAllLinked = existing.allLinkedToOther;
+            existing.allLinkedToOther = existing.allLinkedToOther && linkedToOther;
+            existing.anyLinkedToOther = existing.anyLinkedToOther || linkedToOther;
+            if (!linkedToOther && wasAllLinked) {
+              existing.firstSlot = { participantId: p.id, memberIndex: idx };
+            }
+          } else {
+            byKey.set(norm, {
+              key: norm,
+              displayName,
+              firstSlot: { participantId: p.id, memberIndex: idx },
+              turns: [{ turnNumber: p.turnNumber, isShared: true }],
+              allLinkedToOther: linkedToOther,
+              anyLinkedToOther: linkedToOther
+            });
+          }
+        });
+      } else {
+        const displayName = (p.members?.[0]?.name || getParticipantName(p) || `Turno #${p.turnNumber}`).trim();
+        const norm = normalizeParticipantName(displayName) || p.id;
+        const linkedToOther = Boolean(p.userId && p.userId !== authUser?.uid);
+        const existing = byKey.get(norm);
+        if (existing) {
+          if (!existing.turns.some(t => t.turnNumber === p.turnNumber && !t.isShared)) {
+            existing.turns.push({ turnNumber: p.turnNumber, isShared: false });
+          }
+          const wasAllLinked = existing.allLinkedToOther;
+          existing.allLinkedToOther = existing.allLinkedToOther && linkedToOther;
+          existing.anyLinkedToOther = existing.anyLinkedToOther || linkedToOther;
+          if (!linkedToOther && wasAllLinked) {
+            existing.firstSlot = { participantId: p.id, memberIndex: undefined };
+          }
+        } else {
+          byKey.set(norm, {
+            key: norm,
+            displayName,
+            firstSlot: { participantId: p.id, memberIndex: undefined },
+            turns: [{ turnNumber: p.turnNumber, isShared: false }],
+            allLinkedToOther: linkedToOther,
+            anyLinkedToOther: linkedToOther
+          });
+        }
+      }
+    });
+
+    return Array.from(byKey.values());
+  })();
 
   return (
     <Box sx={{ minHeight: '100vh', bgcolor: 'background.default', pb: 6 }}>
@@ -781,8 +852,8 @@ const PublicTurnsView = () => {
         <DialogContent>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5, fontSize: '0.85rem' }}>
             {isPollaAdmin
-              ? "Selecciona cuál de los siguientes turnos te corresponde en esta polla:"
-              : "Selecciona tu nombre en la lista. Enviaremos un aviso al administrador para que confirme tu cuenta."}
+              ? "Selecciona tu nombre en la lista. Si tienes más de un número, se vincularán todos automáticamente:"
+              : "Selecciona tu nombre en la lista. Si tienes más de un número, se solicitarán todos juntos para que el administrador confirme."}
           </Typography>
 
           <RadioGroup
@@ -797,57 +868,64 @@ const PublicTurnsView = () => {
             }}
           >
             <Stack spacing={1}>
-              {sortedParticipants.map((p) => {
-                if (p.type === 'shared') {
-                  return (
-                    <Box key={p.id} sx={{ p: 1.25, bgcolor: 'surface.muted', borderRadius: 2, border: 1, borderColor: 'divider' }}>
-                      <Typography variant="caption" sx={{ fontWeight: 800, color: 'text.secondary', display: 'block', mb: 0.5 }}>
-                        Turno #{p.turnNumber} (Compartido)
-                      </Typography>
-                      {p.members.map((m, idx) => (
-                        <FormControlLabel
-                          key={idx}
-                          value={`${p.id}${SLOT_SEPARATOR}${idx}`}
-                          control={<Radio size="small" color="secondary" />}
-                          label={
-                            <Typography variant="body2" sx={{ fontWeight: 700, fontSize: '0.88rem' }}>
-                              {m.name || `Miembro ${idx + 1}`} {m.userId ? "(Ya vinculado)" : ""}
-                            </Typography>
-                          }
-                          disabled={Boolean(m.userId && m.userId !== authUser?.uid)}
-                        />
-                      ))}
-                    </Box>
-                  );
-                }
+              {groupedLinkOptions.map((opt) => {
+                const slotValue = `${opt.firstSlot.participantId}${SLOT_SEPARATOR}${opt.firstSlot.memberIndex ?? 'single'}`;
+                const isSelected = Boolean(
+                  selectedSlot &&
+                  selectedSlot.participantId === opt.firstSlot.participantId &&
+                  selectedSlot.memberIndex === opt.firstSlot.memberIndex
+                );
+                const turnLabels = opt.turns.map(t => `#${t.turnNumber}${t.isShared ? ' (Comp.)' : ''}`).join(', ');
+                const isMulti = opt.turns.length > 1;
 
                 return (
                   <Paper
-                    key={p.id}
+                    key={opt.key}
                     variant="outlined"
                     sx={{
-                      p: 1,
+                      p: 1.25,
                       borderRadius: 2,
-                      borderColor: selectedSlot?.participantId === p.id ? 'secondary.main' : 'divider',
-                      bgcolor: selectedSlot?.participantId === p.id ? 'surface.paid' : 'background.paper'
+                      borderColor: isSelected ? 'secondary.main' : 'divider',
+                      bgcolor: isSelected ? 'surface.paid' : 'background.paper',
+                      opacity: opt.allLinkedToOther ? 0.6 : 1
                     }}
                   >
                     <FormControlLabel
-                      value={`${p.id}${SLOT_SEPARATOR}single`}
+                      value={slotValue}
                       control={<Radio size="small" color="secondary" />}
+                      sx={{ width: '100%', m: 0 }}
                       label={
-                        <Box>
-                          <Typography variant="body2" sx={{ fontWeight: 700, fontSize: '0.88rem' }}>
-                            Turno #{p.turnNumber}: {getParticipantName(p)}
+                        <Box sx={{ width: '100%' }}>
+                          <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap">
+                            <Typography variant="body2" sx={{ fontWeight: 800, fontSize: '0.9rem', color: 'text.primary' }}>
+                              {opt.displayName}
+                            </Typography>
+                            {isMulti && (
+                              <Chip
+                                label={`${opt.turns.length} números`}
+                                size="small"
+                                sx={{
+                                  height: 18,
+                                  fontSize: '0.62rem',
+                                  fontWeight: 800,
+                                  bgcolor: 'surface.paid',
+                                  color: 'secondary.main',
+                                  borderRadius: 1
+                                }}
+                              />
+                            )}
+                          </Stack>
+                          <Typography variant="caption" color="text.secondary" sx={{ display: 'block', fontWeight: 600 }}>
+                            {isMulti ? `Turnos ${turnLabels}` : `Turno ${turnLabels}`}
                           </Typography>
-                          {p.userId && p.userId !== authUser?.uid && (
-                            <Typography variant="caption" color="text.secondary">
-                              (Ya vinculado a otro usuario)
+                          {opt.allLinkedToOther && (
+                            <Typography variant="caption" color="text.secondary" sx={{ display: 'block', fontStyle: 'italic' }}>
+                              (Ya vinculado a otra cuenta)
                             </Typography>
                           )}
                         </Box>
                       }
-                      disabled={Boolean(p.userId && p.userId !== authUser?.uid)}
+                      disabled={opt.allLinkedToOther}
                     />
                   </Paper>
                 );

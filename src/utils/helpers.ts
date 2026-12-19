@@ -27,6 +27,20 @@ export const getDeadlineDate = (baseDateStr: string, graceDays: number): string 
 
 export const getParticipantName = (p: Participant) => p.members.map(m => m.name).join(" y ");
 
+/**
+ * Normaliza nombres de participantes para detectar turnos repetidos de la misma persona
+ * (insensible a mayúsculas, tildes y espacios múltiples).
+ */
+export const normalizeParticipantName = (name?: string): string => {
+  if (!name) return "";
+  return name
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ");
+};
+
 export const triggerConfetti = () => {
   if (typeof confetti === 'undefined') return;
   
