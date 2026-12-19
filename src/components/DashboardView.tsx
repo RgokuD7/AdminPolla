@@ -38,9 +38,10 @@ import {
   AccountBalance as BankIcon,
   Check as CheckIcon,
   Receipt as ReceiptIcon,
-  CloudUpload as UploadIcon
+  CloudUpload as UploadIcon,
+  PersonAdd as PersonAddIcon
 } from "@mui/icons-material";
-import { AppSettings, Participant, PaymentReceipt } from "@/types";
+import { AppSettings, Participant, PaymentReceipt, LinkRequest } from "@/types";
 import { 
   formatCurrency, 
   formatDateReadable, 
@@ -55,6 +56,7 @@ import {
 import { PollaService } from "@/services/firestore";
 import { UploadReceiptDialog } from "./UploadReceiptDialog";
 import { ReviewReceiptDialog } from "./ReviewReceiptDialog";
+import { ReviewLinkRequestsDialog } from "./ReviewLinkRequestsDialog";
 
 interface DashboardViewProps {
   groupId: string;
@@ -98,6 +100,44 @@ const DashboardView: React.FC<DashboardViewProps> = ({
   }>({ open: false, item: null });
 
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
+
+  // Solicitudes de vinculación de cuenta pendientes (Admin)
+  const [pendingLinkRequests, setPendingLinkRequests] = useState<LinkRequest[]>([]);
+  const [linkRequestsModalOpen, setLinkRequestsModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (!isAdmin || !groupId) {
+      setPendingLinkRequests([]);
+      return;
+    }
+    const unsub = PollaService.subscribeToPendingLinkRequests(groupId, (reqs) => {
+      setPendingLinkRequests(reqs);
+    });
+    return () => unsub();
+  }, [isAdmin, groupId]);
+
+  const handleApproveLinkRequest = async (req: LinkRequest, linkAllMatching: boolean) => {
+    if (!currentUserId) return;
+    const result = await PollaService.approveLinkRequest(groupId, req, currentUserId, linkAllMatching);
+    const turnsText = result.linkedTurns.length > 1
+      ? `turnos #${result.linkedTurns.join(", #")}`
+      : `Turno #${result.linkedTurns[0] ?? req.turnNumber}`;
+    setSnackbar({
+      open: true,
+      message: `${req.userName} vinculado a ${req.targetName} (${turnsText})`,
+      pid: ""
+    });
+  };
+
+  const handleRejectLinkRequest = async (req: LinkRequest) => {
+    if (!currentUserId) return;
+    await PollaService.rejectLinkRequest(groupId, req.userId, currentUserId);
+    setSnackbar({
+      open: true,
+      message: `Solicitud de ${req.userName} rechazada`,
+      pid: ""
+    });
+  };
 
   const isParticipantPaid = (p: Participant, turn: number) => {
     return p.paymentHistory?.[turn] ?? false;
@@ -746,6 +786,47 @@ ${pendingListFormatted ? `\n⚠️ *Regularizar a la brevedad.*` : ""}
             </Button>
           )}
         </Stack>
+
+        {/* ─── Banner de Solicitudes de Vinculación Pendientes (Admin) ─── */}
+        {isAdmin && pendingLinkRequests.length > 0 && (
+          <Paper 
+            sx={{ 
+              p: 1.5, 
+              mb: 2, 
+              bgcolor: 'surface.paid', 
+              border: 1, 
+              borderColor: 'secondary.main', 
+              borderRadius: 2, 
+              display: 'flex', 
+              alignItems: 'center', 
+              justifyContent: 'space-between',
+              gap: 1.5
+            }}
+          >
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0, flex: 1 }}>
+              <PersonAddIcon sx={{ color: 'secondary.main', fontSize: 22, flexShrink: 0 }} />
+              <Box sx={{ minWidth: 0 }}>
+                <Typography variant="body2" sx={{ fontWeight: 800, color: 'text.primary', lineHeight: 1.2 }}>
+                  {pendingLinkRequests.length === 1
+                    ? "1 solicitud de vinculación"
+                    : `${pendingLinkRequests.length} solicitudes de vinculación`}
+                </Typography>
+                <Typography variant="caption" color="text.secondary" noWrap sx={{ display: 'block' }}>
+                  {pendingLinkRequests[0].userName} → {pendingLinkRequests[0].targetName}
+                </Typography>
+              </Box>
+            </Box>
+            <Button 
+              size="small" 
+              variant="contained" 
+              color="secondary" 
+              onClick={() => setLinkRequestsModalOpen(true)}
+              sx={{ fontWeight: 800, borderRadius: 1.5, minHeight: 44, px: 2, whiteSpace: 'nowrap' }}
+            >
+              Revisar
+            </Button>
+          </Paper>
+        )}
 
         {/* ─── Banner de Comprobantes Pendientes (Admin) ─── */}
         {isAdmin && pendingReceipts.length > 0 && (
@@ -1413,6 +1494,17 @@ ${pendingListFormatted ? `\n⚠️ *Regularizar a la brevedad.*` : ""}
           onSuccess={() => {
             setSnackbar({ open: true, message: "¡Comprobante enviado exitosamente! Quedó en revisión.", pid: "" });
           }}
+        />
+      )}
+
+      {/* ─── Modal de Revisión de Solicitudes de Vinculación (Admin) ─── */}
+      {isAdmin && (
+        <ReviewLinkRequestsDialog
+          open={linkRequestsModalOpen}
+          onClose={() => setLinkRequestsModalOpen(false)}
+          requests={pendingLinkRequests}
+          onApprove={handleApproveLinkRequest}
+          onReject={handleRejectLinkRequest}
         />
       )}
 

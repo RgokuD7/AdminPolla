@@ -1,42 +1,391 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
-    // Reglas para la colección 'pollas'
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: pollas
+    // Document ID: auto-generated Firestore ID
+    // Fields:
+    //   - adminId: string (required on create, 1..128 chars, immutable) - Primary owner UID
+    //   - userId: string (optional legacy field, 1..128 chars, immutable) - Legacy owner UID
+    //   - adminIds: list<string> (optional on legacy docs, max 50) - All admin UIDs (must include owner when written)
+    //   - admins: list<map> (optional on legacy docs, max 50) - Admin metadata ({uid, email, displayName, addedAt?})
+    //   - participantUserIds: list<string> (optional on legacy docs, max 200) - Linked participant UIDs
+    //   - settings: map (required) - AppSettings:
+    //       * groupName: string (1..150 chars)
+    //       * quotaAmount: number (0..1000000000000)
+    //       * currentTurn: number (0..1000)
+    //       * frequency: string ('biweekly' | 'monthly')
+    //       * startDate: string (8..64 chars)
+    //       * graceDays1: number (optional, 0..365)
+    //       * graceDays2: number (optional, 0..365)
+    //       * isLocked: bool (optional)
+    //   - participants: list<map> (required, max 200) - Participant slots and payment histories/receipts
+    //   - createdAt: timestamp | int (optional on merge saves, immutable once set) - Creation timestamp
+    //   - updatedAt: timestamp | int (optional) - Last update timestamp
+    //
+    // Subcollection: pollas/{pollaId}/linkRequests
+    // Document ID: {requesterUid} (must equal requester's Firebase Auth UID)
+    // Fields:
+    //   - userId: string (required, must equal requesterUid, immutable) - Requester UID
+    //   - userEmail: string (required, valid email or empty, max 254 chars) - Requester email
+    //   - userName: string (required, 1..120 chars) - Requester display name
+    //   - userPhotoUrl: string (optional, http/https URL, max 2048 chars) - Requester avatar URL
+    //   - userPhone: string (optional, max 40 chars) - Requester phone number
+    //   - userBankDetails: string (optional, max 1500 chars) - Requester bank transfer info
+    //   - participantId: string (required, 1..128 chars) - Target participant slot ID
+    //   - memberIndex: int (optional, 0..50) - Target member index for shared turns
+    //   - targetName: string (required, 0..150 chars) - Target slot display name
+    //   - turnNumber: int (required, 1..1000) - Target turn number
+    //   - relatedTurns: list<int> (optional, max 200) - Additional matching turn numbers
+    //   - status: string (required, 'pending' | 'approved' | 'rejected') - Approval workflow state
+    //   - createdAt: timestamp | int (required) - Submission timestamp
+    //   - resolvedAt: timestamp | int (optional, admin-only) - Resolution timestamp
+    //   - resolvedBy: string (optional, admin-only, 1..128 chars) - Approver/rejecter admin UID
+    //
+    // Collection: users
+    // Document ID: {userId} (must equal Firebase Auth UID)
+    // Fields:
+    //   - uid: string (required, must equal userId, immutable) - User UID
+    //   - email: string (required, valid email or empty, max 254 chars) - User email
+    //   - displayName: string (optional, max 120 chars) - User display name
+    //   - phone: string (optional, max 40 chars) - Contact phone
+    //   - bankDetails: string (optional, max 1500 chars) - Bank transfer details
+    //   - fcmToken: string (optional, max 512 chars) - Push notification token
+    //   - updatedAt: timestamp | int (optional) - Last update timestamp
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Core Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function isValidUid(val) {
+      return val is string && val.size() >= 1 && val.size() <= 128;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || isValidString(data[field], minLen, maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidEmailOrEmpty(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        (email == "" || isValidEmail(email));
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+        url.size() <= 2048 &&
+        (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    function isValidTimestampOrMillis(val) {
+      return val is timestamp || (val is int && val > 0);
+    }
+
+    // ===============================================================
+    // Polla Authorization Helpers (Legacy-Safe)
+    // ===============================================================
+
+    function getPollaOwnerId(data) {
+      return data.get('adminId', '') != ''
+        ? data.get('adminId', '')
+        : data.get('userId', '');
+    }
+
+    function isPollaOwner(data) {
+      return isAuthenticated() && (
+        data.get('adminId', '') == request.auth.uid ||
+        data.get('userId', '') == request.auth.uid
+      );
+    }
+
+    function isPollaAdmin(data) {
+      return isPollaOwner(data) || (
+        isAuthenticated() &&
+        data.get('adminIds', []) is list &&
+        request.auth.uid in data.get('adminIds', [])
+      );
+    }
+
+    function isPollaParticipant(data) {
+      return isAuthenticated() &&
+        data.get('participantUserIds', []) is list &&
+        request.auth.uid in data.get('participantUserIds', []);
+    }
+
+    function parentPollaExists(pollaId) {
+      return exists(/databases/$(database)/documents/pollas/$(pollaId));
+    }
+
+    function isParentPollaAdmin(pollaId) {
+      return isAuthenticated() &&
+        parentPollaExists(pollaId) &&
+        isPollaAdmin(get(/databases/$(database)/documents/pollas/$(pollaId)).data);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidPollaSettings(s) {
+      return s is map &&
+        s.keys().hasOnly([
+          'groupName', 'quotaAmount', 'currentTurn', 'frequency',
+          'startDate', 'graceDays1', 'graceDays2', 'isLocked'
+        ]) &&
+        s.keys().hasAll([
+          'groupName', 'quotaAmount', 'currentTurn', 'frequency', 'startDate'
+        ]) &&
+        isValidString(s.groupName, 1, 150) &&
+        s.quotaAmount is number && s.quotaAmount >= 0 && s.quotaAmount <= 1000000000000 &&
+        s.currentTurn is number && s.currentTurn >= 0 && s.currentTurn <= 1000 &&
+        s.frequency is string && s.frequency in ['biweekly', 'monthly'] &&
+        isValidString(s.startDate, 8, 64) &&
+        (!('graceDays1' in s) || (s.graceDays1 is number && s.graceDays1 >= 0 && s.graceDays1 <= 365)) &&
+        (!('graceDays2' in s) || (s.graceDays2 is number && s.graceDays2 >= 0 && s.graceDays2 <= 365)) &&
+        (!('isLocked' in s) || s.isLocked is bool);
+    }
+
+    function isValidPolla(data) {
+      return data.keys().hasOnly([
+          'adminId', 'userId', 'adminIds', 'admins', 'participantUserIds',
+          'settings', 'participants', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasAll(['settings', 'participants']) &&
+        (('adminId' in data && isValidUid(data.adminId)) ||
+         ('userId' in data && isValidUid(data.userId))) &&
+        (!('adminId' in data) || isValidUid(data.adminId)) &&
+        (!('userId' in data) || isValidUid(data.userId)) &&
+        (!('adminIds' in data) || isValidList(data.adminIds, 50)) &&
+        (!('admins' in data) || isValidList(data.admins, 50)) &&
+        (!('participantUserIds' in data) || isValidList(data.participantUserIds, 200)) &&
+        isValidPollaSettings(data.settings) &&
+        isValidList(data.participants, 200) &&
+        (!('createdAt' in data) || isValidTimestampOrMillis(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidTimestampOrMillis(data.updatedAt));
+    }
+
+    function isPollaOwnerImmutable() {
+      let oldAdminId = resource.data.get('adminId', '');
+      let oldUserId = resource.data.get('userId', '');
+      let newAdminId = request.resource.data.get('adminId', '');
+      let newUserId = request.resource.data.get('userId', '');
+      return (
+        // Keep adminId immutable (or allow migrating a legacy userId-only doc to its own userId)
+        (oldAdminId != '' ? newAdminId == oldAdminId : newAdminId in ['', oldUserId]) &&
+        // Keep legacy userId immutable
+        newUserId == oldUserId &&
+        // Keep createdAt immutable if it already exists
+        (!('createdAt' in resource.data) ||
+          request.resource.data.get('createdAt', null) == resource.data.get('createdAt', null))
+      );
+    }
+
+    function ownerPreservedInAdminIds() {
+      let ownerId = getPollaOwnerId(resource.data);
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['adminIds']) ||
+        (request.resource.data.adminIds is list && ownerId != '' && ownerId in request.resource.data.adminIds);
+    }
+
+    function isValidLinkRequest(data, requesterUid) {
+      return data.keys().hasOnly([
+          'userId', 'userEmail', 'userName', 'userPhotoUrl', 'userPhone',
+          'userBankDetails', 'participantId', 'memberIndex', 'targetName',
+          'turnNumber', 'relatedTurns', 'status', 'createdAt',
+          'resolvedAt', 'resolvedBy'
+        ]) &&
+        data.keys().hasAll([
+          'userId', 'userEmail', 'userName', 'participantId',
+          'targetName', 'turnNumber', 'status', 'createdAt'
+        ]) &&
+        data.userId is string && data.userId == requesterUid &&
+        isValidEmailOrEmpty(data.userEmail) &&
+        isValidString(data.userName, 1, 120) &&
+        (!('userPhotoUrl' in data) || isValidUrl(data.userPhotoUrl)) &&
+        isValidOptionalString(data, 'userPhone', 0, 40) &&
+        isValidOptionalString(data, 'userBankDetails', 0, 1500) &&
+        isValidString(data.participantId, 1, 128) &&
+        (!('memberIndex' in data) || (data.memberIndex is int && data.memberIndex >= 0 && data.memberIndex <= 50)) &&
+        isValidString(data.targetName, 0, 150) &&
+        data.turnNumber is int && data.turnNumber >= 1 && data.turnNumber <= 1000 &&
+        (!('relatedTurns' in data) || isValidList(data.relatedTurns, 200)) &&
+        data.status is string && data.status in ['pending', 'approved', 'rejected'] &&
+        isValidTimestampOrMillis(data.createdAt) &&
+        (!('resolvedAt' in data) || isValidTimestampOrMillis(data.resolvedAt)) &&
+        (!('resolvedBy' in data) || isValidUid(data.resolvedBy));
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'phone', 'bankDetails', 'fcmToken', 'updatedAt'
+        ]) &&
+        data.keys().hasAll(['uid', 'email']) &&
+        data.uid is string && data.uid == userId &&
+        isValidEmailOrEmpty(data.email) &&
+        isValidOptionalString(data, 'displayName', 0, 120) &&
+        isValidOptionalString(data, 'phone', 0, 40) &&
+        isValidOptionalString(data, 'bankDetails', 0, 1500) &&
+        isValidOptionalString(data, 'fcmToken', 0, 512) &&
+        (!('updatedAt' in data) || isValidTimestampOrMillis(data.updatedAt));
+    }
+
+    // ===============================================================
+    // Collection: /pollas/{pollaId}
+    // ===============================================================
+
     match /pollas/{pollaId} {
-      
-      // LECTURA PÚBLICA:
-      // Permite que cualquiera con el ID (Link) pueda ver el calendario y turnos básicos.
-      allow read: if true;
+      // Single-document get is intentionally public for PublicTurnsView shareable links.
+      allow get: if true;
 
-      // CREAR:
-      // El usuario debe estar autenticado y ser el adminId del documento.
-      allow create: if request.auth != null 
-                    && request.resource.data.adminId == request.auth.uid;
-
-      // ACTUALIZAR:
-      // 1. El administrador de la polla.
-      // 2. O un participante registrado (para vincular su cuenta o subir comprobantes).
-      allow update: if request.auth != null && (
+      // Collection queries MUST be statically provable by Firestore query rules engine.
+      // Direct field references (without .get() wrappers) enable static query proof for:
+      //   - where("adminId", "==", uid)
+      //   - where("userId", "==", uid)
+      //   - where("adminIds", "array-contains", uid)
+      //   - where("participantUserIds", "array-contains", uid)
+      allow list: if isAuthenticated() && (
         resource.data.adminId == request.auth.uid ||
-        (resource.data.participantUserIds != null && request.auth.uid in resource.data.participantUserIds) ||
-        (request.resource.data.participantUserIds != null && request.auth.uid in request.resource.data.participantUserIds)
+        resource.data.userId == request.auth.uid ||
+        request.auth.uid in resource.data.adminIds ||
+        request.auth.uid in resource.data.participantUserIds
       );
 
-      // BORRAR: Solo el creador / administrador
-      allow delete: if request.auth != null 
-                    && resource.data.adminId == request.auth.uid;
-    }
-    
-    // Reglas para la colección 'users' (perfil, datos de transferencia)
-    match /users/{userId} {
-      // Lectura permitida a usuarios autenticados (para obtener datos bancarios del beneficiario)
-      allow read: if request.auth != null;
-      // Escritura restringida al propio dueño del perfil
-      allow write: if request.auth != null && request.auth.uid == userId;
+      // Only authenticated users can create a polla owned by themselves.
+      allow create: if isAuthenticated() &&
+        isValidPolla(request.resource.data) &&
+        request.resource.data.adminId == request.auth.uid &&
+        !('userId' in request.resource.data) &&
+        (!('adminIds' in request.resource.data) || request.auth.uid in request.resource.data.adminIds);
+
+      // Update Case A: Owner or Co-Admin (owner & createdAt immutable; owner cannot be removed from adminIds).
+      // Update Case B: Linked Participant submitting payment receipts (restricted to participants & updatedAt only,
+      //                preserving turn count; cannot modify settings, adminId, adminIds, admins, or participantUserIds).
+      allow update: if isAuthenticated() &&
+        isValidPolla(request.resource.data) && (
+          (
+            isPollaAdmin(resource.data) &&
+            isPollaOwnerImmutable() &&
+            ownerPreservedInAdminIds()
+          ) ||
+          (
+            isPollaParticipant(resource.data) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participants', 'updatedAt']) &&
+            request.resource.data.participants.size() == resource.data.get('participants', []).size()
+          )
+        );
+
+      // Only the primary owner can delete a polla (co-admins and participants cannot).
+      allow delete: if isPollaOwner(resource.data);
+
+      // ===============================================================
+      // Subcollection: /pollas/{pollaId}/linkRequests/{requesterUid}
+      // ===============================================================
+
+      match /linkRequests/{requesterUid} {
+        // Requester can read their own request; parent polla admins can read any request.
+        allow get: if isOwner(requesterUid) || isParentPollaAdmin(pollaId);
+
+        // Only parent polla admins can list/query linkRequests (e.g., where("status", "==", "pending")).
+        allow list: if isParentPollaAdmin(pollaId);
+
+        // Requester can create their own pending request for an existing polla.
+        allow create: if isOwner(requesterUid) &&
+          parentPollaExists(pollaId) &&
+          isValidLinkRequest(request.resource.data, requesterUid) &&
+          request.resource.data.status == 'pending' &&
+          !('resolvedAt' in request.resource.data) &&
+          !('resolvedBy' in request.resource.data);
+
+        // Update Case A: Requester re-submitting a pending request (e.g. after rejection).
+        // Update Case B: Parent polla admin resolving a pending request to approved/rejected.
+        allow update: if isValidLinkRequest(request.resource.data, requesterUid) && (
+          (
+            isOwner(requesterUid) &&
+            parentPollaExists(pollaId) &&
+            request.resource.data.status == 'pending' &&
+            !('resolvedAt' in request.resource.data) &&
+            !('resolvedBy' in request.resource.data)
+          ) ||
+          (
+            isParentPollaAdmin(pollaId) &&
+            resource.data.status == 'pending' &&
+            request.resource.data.status in ['approved', 'rejected'] &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'resolvedAt', 'resolvedBy']) &&
+            'resolvedAt' in request.resource.data &&
+            'resolvedBy' in request.resource.data &&
+            request.resource.data.resolvedBy == request.auth.uid
+          )
+        );
+
+        // Requester can cancel their own request; parent polla admins can clean up.
+        allow delete: if isOwner(requesterUid) || isParentPollaAdmin(pollaId);
+      }
     }
 
-    // Bloquear cualquier otra colección no autorizada
+    // ===============================================================
+    // Collection: /users/{userId}
+    // ===============================================================
+
+    match /users/{userId} {
+      // Authenticated read/list required for UserService.findUserByEmail, getUserProfile,
+      // and bank transfer lookup for beneficiaries and co-admins.
+      // NOTE: Consider splitting public transfer/lookup info from private PII before large-scale launch.
+      allow get, list: if isAuthenticated();
+
+      // Users can only create and update their own profile with strict schema and size bounds.
+      allow create: if isOwner(userId) &&
+        uidUnchanged() &&
+        isValidUserProfile(request.resource.data, userId);
+
+      allow update: if isOwner(userId) &&
+        uidNotModified() &&
+        isValidUserProfile(request.resource.data, userId);
+
+      // Profile deletion from client is disabled.
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // Default Deny Catch-All
+    // ===============================================================
+
     match /{document=**} {
       allow read, write: if false;
     }

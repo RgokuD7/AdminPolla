@@ -13,11 +13,44 @@ import {
   addDoc
 } from "firebase/firestore";
 import { db } from "../firebase";
-import { PollaGroup, AppSettings, Participant, UserProfile } from "../types";
+import { PollaGroup, AppSettings, Participant, UserProfile, PollaAdminInfo, LinkRequest } from "../types";
 
 // Colecciones en Firestore
 const POLLAS_COLLECTION = "pollas";
 const USERS_COLLECTION = "users";
+const LINK_REQUESTS_SUBCOLLECTION = "linkRequests";
+
+/**
+ * Elimina recursivamente propiedades con valor `undefined` antes de enviar a Firestore
+ * (Firestore rechaza `undefined` dentro de objetos o arreglos).
+ */
+export const stripUndefined = <T>(value: T): T => {
+  if (value === null || value === undefined) return value;
+  if (value instanceof Timestamp) return value;
+  if (Array.isArray(value)) {
+    return value.map(item => stripUndefined(item)) as unknown as T;
+  }
+  if (typeof value === "object") {
+    const cleaned: Record<string, unknown> = {};
+    Object.entries(value as Record<string, unknown>).forEach(([k, v]) => {
+      if (v !== undefined) {
+        cleaned[k] = stripUndefined(v);
+      }
+    });
+    return cleaned as T;
+  }
+  return value;
+};
+
+/**
+ * Determina si un usuario (por UID) tiene permisos de administrador sobre una polla
+ */
+export const isUserAdminOfPolla = (polla: PollaGroup | undefined | null, uid: string | undefined | null): boolean => {
+  if (!polla || !uid) return false;
+  if (polla.adminId === uid) return true;
+  if (Array.isArray(polla.adminIds) && polla.adminIds.includes(uid)) return true;
+  return false;
+};
 
 /**
  * Extrae todos los UIDs de usuarios vinculados a los participantes de una polla
@@ -34,14 +67,41 @@ export const extractParticipantUserIds = (participants: Participant[]): string[]
 };
 
 /**
+ * Mapea un documento de Firestore a PollaGroup de forma consistente
+ */
+const mapDocToPolla = (id: string, data: Record<string, any>): PollaGroup => {
+  const adminId = data.adminId || data.userId;
+  const rawAdminIds: string[] = Array.isArray(data.adminIds) ? data.adminIds : [];
+  const mergedAdminIds = Array.from(new Set([
+    ...(adminId ? [adminId] : []),
+    ...rawAdminIds
+  ]));
+
+  return {
+    id,
+    adminId,
+    adminIds: mergedAdminIds,
+    admins: Array.isArray(data.admins) ? (data.admins as PollaAdminInfo[]) : [],
+    participantUserIds: Array.isArray(data.participantUserIds) ? data.participantUserIds : [],
+    settings: data.settings as AppSettings,
+    participants: (data.participants || []) as Participant[],
+    createdAt: data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now(),
+  };
+};
+
+/**
  * Servicio para gestionar las Pollas en Firestore
  */
 export const PollaService = {
   
   /**
-   * Crea una nueva Polla asociada a un usuario
+   * Crea una nueva Polla asociada a un usuario administrador
    */
-  createPolla: async (userId: string, groupName: string): Promise<string> => {
+  createPolla: async (
+    userId: string, 
+    groupName: string, 
+    ownerInfo?: { email?: string | null; displayName?: string | null }
+  ): Promise<string> => {
     const defaultSettings: AppSettings = {
       groupName: groupName,
       quotaAmount: 0,
@@ -53,8 +113,19 @@ export const PollaService = {
       isLocked: false,
     };
 
+    const admins: PollaAdminInfo[] = [
+      {
+        uid: userId,
+        email: (ownerInfo?.email || "").trim().toLowerCase(),
+        displayName: ownerInfo?.displayName || "Administrador",
+        addedAt: Date.now()
+      }
+    ];
+
     const newPollaData = {
       adminId: userId,
+      adminIds: [userId],
+      admins,
       participantUserIds: [] as string[],
       settings: defaultSettings,
       participants: [] as Participant[],
@@ -63,7 +134,7 @@ export const PollaService = {
     };
 
     try {
-      const docRef = await addDoc(collection(db, POLLAS_COLLECTION), newPollaData);
+      const docRef = await addDoc(collection(db, POLLAS_COLLECTION), stripUndefined(newPollaData));
       console.log("Polla creada con ID:", docRef.id);
       return docRef.id;
     } catch (error) {
@@ -79,14 +150,17 @@ export const PollaService = {
     try {
       const pollaRef = doc(db, POLLAS_COLLECTION, polla.id);
       const participantUserIds = extractParticipantUserIds(polla.participants);
+      const adminIds = Array.from(new Set([userId, ...(polla.adminIds || [])]));
 
-      await setDoc(pollaRef, {
+      await setDoc(pollaRef, stripUndefined({
         adminId: userId,
+        adminIds,
+        admins: polla.admins || [],
         participantUserIds,
         settings: polla.settings,
         participants: polla.participants,
         updatedAt: Timestamp.now()
-      }, { merge: true });
+      }), { merge: true });
     } catch (error) {
       console.error("Error guardando polla:", error);
       throw error;
@@ -99,10 +173,10 @@ export const PollaService = {
   updateSettings: async (pollaId: string, settings: AppSettings): Promise<void> => {
     try {
       const pollaRef = doc(db, POLLAS_COLLECTION, pollaId);
-      await updateDoc(pollaRef, {
+      await updateDoc(pollaRef, stripUndefined({
         settings: settings,
         updatedAt: Timestamp.now()
-      });
+      }));
     } catch (error) {
       console.error("Error actualizando ajustes:", error);
       throw error;
@@ -117,13 +191,89 @@ export const PollaService = {
       const pollaRef = doc(db, POLLAS_COLLECTION, pollaId);
       const participantUserIds = extractParticipantUserIds(participants);
 
-      await updateDoc(pollaRef, {
+      await updateDoc(pollaRef, stripUndefined({
         participants: participants,
         participantUserIds: participantUserIds,
         updatedAt: Timestamp.now()
-      });
+      }));
     } catch (error) {
       console.error("Error actualizando participantes:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Agrega un co-administrador a la Polla
+   */
+  addAdmin: async (pollaId: string, newAdmin: PollaAdminInfo): Promise<void> => {
+    try {
+      const pollaRef = doc(db, POLLAS_COLLECTION, pollaId);
+      const snap = await getDoc(pollaRef);
+      if (!snap.exists()) throw new Error("Polla no encontrada");
+
+      const data = snap.data();
+      const ownerId: string | undefined = data.adminId || data.userId;
+      const existingAdminIds: string[] = Array.isArray(data.adminIds) ? data.adminIds : [];
+      const existingAdmins: PollaAdminInfo[] = Array.isArray(data.admins) ? data.admins : [];
+
+      const nextAdminIds = Array.from(new Set([
+        ...(ownerId ? [ownerId] : []),
+        ...existingAdminIds,
+        newAdmin.uid
+      ]));
+
+      const cleanNewAdmin: PollaAdminInfo = {
+        uid: newAdmin.uid,
+        email: (newAdmin.email || "").trim().toLowerCase(),
+        displayName: newAdmin.displayName || newAdmin.email || "Administrador",
+        addedAt: newAdmin.addedAt || Date.now()
+      };
+
+      const filteredAdmins = existingAdmins.filter(a => a.uid !== newAdmin.uid);
+      const nextAdmins = [...filteredAdmins, cleanNewAdmin];
+
+      await updateDoc(pollaRef, stripUndefined({
+        adminIds: nextAdminIds,
+        admins: nextAdmins,
+        updatedAt: Timestamp.now()
+      }));
+    } catch (error) {
+      console.error("Error agregando administrador:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Elimina un co-administrador de la Polla (nunca permite remover al creador principal)
+   */
+  removeAdmin: async (pollaId: string, targetUid: string): Promise<void> => {
+    try {
+      const pollaRef = doc(db, POLLAS_COLLECTION, pollaId);
+      const snap = await getDoc(pollaRef);
+      if (!snap.exists()) throw new Error("Polla no encontrada");
+
+      const data = snap.data();
+      const ownerId: string | undefined = data.adminId || data.userId;
+      if (ownerId && targetUid === ownerId) {
+        throw new Error("No se puede eliminar al creador principal de la polla.");
+      }
+
+      const existingAdminIds: string[] = Array.isArray(data.adminIds) ? data.adminIds : [];
+      const existingAdmins: PollaAdminInfo[] = Array.isArray(data.admins) ? data.admins : [];
+
+      const nextAdminIds = Array.from(new Set([
+        ...(ownerId ? [ownerId] : []),
+        ...existingAdminIds.filter(uid => uid !== targetUid)
+      ]));
+      const nextAdmins = existingAdmins.filter(a => a.uid !== targetUid);
+
+      await updateDoc(pollaRef, stripUndefined({
+        adminIds: nextAdminIds,
+        admins: nextAdmins,
+        updatedAt: Timestamp.now()
+      }));
+    } catch (error) {
+      console.error("Error eliminando administrador:", error);
       throw error;
     }
   },
@@ -136,15 +286,7 @@ export const PollaService = {
       const docRef = doc(db, POLLAS_COLLECTION, pollaId);
       const snap = await getDoc(docRef);
       if (!snap.exists()) return null;
-      const data = snap.data();
-      return {
-        id: snap.id,
-        adminId: data.adminId || data.userId,
-        participantUserIds: data.participantUserIds || [],
-        settings: data.settings as AppSettings,
-        participants: (data.participants || []) as Participant[],
-        createdAt: data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now(),
-      };
+      return mapDocToPolla(snap.id, snap.data());
     } catch (error) {
       console.error("Error obteniendo polla por ID:", error);
       throw error;
@@ -152,54 +294,263 @@ export const PollaService = {
   },
 
   /**
-   * Suscribe a las Pollas que un usuario ADMINISTRA (adminId == userId)
+   * Suscribe a las Pollas que un usuario ADMINISTRA (creador adminId == userId O co-admin en adminIds)
    */
   subscribeToUserPollas: (userId: string, callback: (pollas: PollaGroup[]) => void) => {
-    const q = query(collection(db, POLLAS_COLLECTION), where("adminId", "==", userId));
-    
-    return onSnapshot(q, (snapshot) => {
-      const pollas: PollaGroup[] = [];
-      snapshot.forEach((doc) => {
-        const data = doc.data();
-        pollas.push({
-          id: doc.id,
-          adminId: data.adminId,
-          participantUserIds: data.participantUserIds || [],
-          settings: data.settings as AppSettings,
-          participants: (data.participants || []) as Participant[],
-          createdAt: data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now(),
-        });
+    const ownerMap = new Map<string, PollaGroup>();
+    const coAdminMap = new Map<string, PollaGroup>();
+
+    const emitMerged = () => {
+      const merged = new Map<string, PollaGroup>();
+      ownerMap.forEach((v, k) => merged.set(k, v));
+      coAdminMap.forEach((v, k) => merged.set(k, v));
+      const list = Array.from(merged.values()).sort((a, b) => b.createdAt - a.createdAt);
+      callback(list);
+    };
+
+    const qOwner = query(collection(db, POLLAS_COLLECTION), where("adminId", "==", userId));
+    const qCoAdmin = query(collection(db, POLLAS_COLLECTION), where("adminIds", "array-contains", userId));
+
+    const unsubOwner = onSnapshot(qOwner, (snapshot) => {
+      ownerMap.clear();
+      snapshot.forEach((d) => {
+        ownerMap.set(d.id, mapDocToPolla(d.id, d.data()));
       });
-      pollas.sort((a, b) => b.createdAt - a.createdAt);
-      callback(pollas);
+      emitMerged();
+    }, (error) => {
+      console.error("Error suscribiendo pollas propias:", error);
+      emitMerged();
     });
+
+    const unsubCoAdmin = onSnapshot(qCoAdmin, (snapshot) => {
+      coAdminMap.clear();
+      snapshot.forEach((d) => {
+        coAdminMap.set(d.id, mapDocToPolla(d.id, d.data()));
+      });
+      emitMerged();
+    }, (error) => {
+      console.error("Error suscribiendo pollas co-admin:", error);
+      emitMerged();
+    });
+
+    return () => {
+      unsubOwner();
+      unsubCoAdmin();
+    };
   },
 
   /**
-   * Suscribe a las Pollas donde el usuario PARTICIPA (participantUserIds array-contains userId)
+   * Suscribe a las Pollas donde el usuario PARTICIPA (y no administra)
    */
   subscribeToParticipantPollas: (userId: string, callback: (pollas: PollaGroup[]) => void) => {
     const q = query(collection(db, POLLAS_COLLECTION), where("participantUserIds", "array-contains", userId));
     
     return onSnapshot(q, (snapshot) => {
       const pollas: PollaGroup[] = [];
-      snapshot.forEach((doc) => {
-        const data = doc.data();
-        // Evitar duplicar si también es el admin
-        if (data.adminId !== userId) {
-          pollas.push({
-            id: doc.id,
-            adminId: data.adminId,
-            participantUserIds: data.participantUserIds || [],
-            settings: data.settings as AppSettings,
-            participants: (data.participants || []) as Participant[],
-            createdAt: data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now(),
-          });
+      snapshot.forEach((d) => {
+        const polla = mapDocToPolla(d.id, d.data());
+        // Evitar duplicar si también es admin o co-admin
+        if (!isUserAdminOfPolla(polla, userId)) {
+          pollas.push(polla);
         }
       });
       pollas.sort((a, b) => b.createdAt - a.createdAt);
       callback(pollas);
+    }, (error) => {
+      console.error("Error suscribiendo pollas de participante:", error);
+      callback([]);
     });
+  },
+
+  /**
+   * Crea una solicitud de vinculación pendiente para que un administrador la confirme
+   */
+  requestLinkToParticipant: async (
+    pollaId: string,
+    participantId: string,
+    user: { uid: string; email: string; name?: string; photoUrl?: string; phone?: string; bankDetails?: string },
+    memberIndex?: number
+  ): Promise<LinkRequest> => {
+    try {
+      const pollaRef = doc(db, POLLAS_COLLECTION, pollaId);
+      const snap = await getDoc(pollaRef);
+      if (!snap.exists()) throw new Error("Polla no encontrada");
+
+      const data = snap.data();
+      const participants: Participant[] = data.participants || [];
+      const targetP = participants.find(p => p.id === participantId);
+      if (!targetP) throw new Error("Participante no encontrado");
+
+      const rawTargetName = (
+        typeof memberIndex === 'number'
+          ? targetP.members[memberIndex]?.name
+          : targetP.members[0]?.name
+      ) || "Participante";
+      const normalizedTarget = rawTargetName.trim().toLowerCase();
+
+      // Detectar turnos adicionales del mismo integrante
+      const relatedTurns: number[] = [];
+      if (normalizedTarget) {
+        participants.forEach(p => {
+          if (p.type === 'shared') {
+            p.members.forEach(m => {
+              if (m.name.trim().toLowerCase() === normalizedTarget && !relatedTurns.includes(p.turnNumber)) {
+                relatedTurns.push(p.turnNumber);
+              }
+            });
+          } else {
+            const firstName = p.members?.[0]?.name?.trim().toLowerCase() || "";
+            if (firstName === normalizedTarget && !relatedTurns.includes(p.turnNumber)) {
+              relatedTurns.push(p.turnNumber);
+            }
+          }
+        });
+      }
+      relatedTurns.sort((a, b) => a - b);
+
+      const reqRef = doc(db, POLLAS_COLLECTION, pollaId, LINK_REQUESTS_SUBCOLLECTION, user.uid);
+      const requestPayload: Omit<LinkRequest, 'id'> = stripUndefined({
+        userId: user.uid,
+        userEmail: (user.email || "").trim().toLowerCase(),
+        userName: user.name?.trim() || user.email || "Usuario",
+        ...(user.photoUrl ? { userPhotoUrl: user.photoUrl } : {}),
+        ...(user.phone ? { userPhone: user.phone } : {}),
+        ...(user.bankDetails ? { userBankDetails: user.bankDetails } : {}),
+        participantId,
+        ...(typeof memberIndex === 'number' ? { memberIndex } : {}),
+        targetName: rawTargetName.trim(),
+        turnNumber: targetP.turnNumber,
+        relatedTurns,
+        status: 'pending' as const,
+        createdAt: Date.now()
+      });
+
+      await setDoc(reqRef, requestPayload);
+      return { id: user.uid, ...requestPayload };
+    } catch (error) {
+      console.error("Error enviando solicitud de vinculación:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Cancela una solicitud de vinculación propia
+   */
+  cancelLinkRequest: async (pollaId: string, userId: string): Promise<void> => {
+    try {
+      const reqRef = doc(db, POLLAS_COLLECTION, pollaId, LINK_REQUESTS_SUBCOLLECTION, userId);
+      await deleteDoc(reqRef);
+    } catch (error) {
+      console.error("Error cancelando solicitud de vinculación:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Escucha la solicitud de vinculación del usuario actual en una Polla
+   */
+  subscribeToMyLinkRequest: (
+    pollaId: string,
+    userId: string,
+    callback: (request: LinkRequest | null) => void
+  ) => {
+    const reqRef = doc(db, POLLAS_COLLECTION, pollaId, LINK_REQUESTS_SUBCOLLECTION, userId);
+    return onSnapshot(reqRef, (snap) => {
+      if (snap.exists()) {
+        callback({ id: snap.id, ...(snap.data() as Omit<LinkRequest, 'id'>) });
+      } else {
+        callback(null);
+      }
+    }, (error) => {
+      console.error("Error escuchando mi solicitud de vinculación:", error);
+      callback(null);
+    });
+  },
+
+  /**
+   * Escucha todas las solicitudes de vinculación pendientes (para Administradores)
+   */
+  subscribeToPendingLinkRequests: (
+    pollaId: string,
+    callback: (requests: LinkRequest[]) => void
+  ) => {
+    const q = query(
+      collection(db, POLLAS_COLLECTION, pollaId, LINK_REQUESTS_SUBCOLLECTION),
+      where("status", "==", "pending")
+    );
+    return onSnapshot(q, (snapshot) => {
+      const list: LinkRequest[] = snapshot.docs.map(d => ({
+        id: d.id,
+        ...(d.data() as Omit<LinkRequest, 'id'>)
+      }));
+      list.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+      callback(list);
+    }, (error) => {
+      console.error("Error escuchando solicitudes de vinculación:", error);
+      callback([]);
+    });
+  },
+
+  /**
+   * Aprueba una solicitud de vinculación (Admin): vincula al usuario y actualiza la solicitud
+   */
+  approveLinkRequest: async (
+    pollaId: string,
+    request: LinkRequest,
+    approverUid: string,
+    linkAllMatching = true
+  ): Promise<{ linkedTurns: number[] }> => {
+    try {
+      // Buscar datos actualizados del perfil si el usuario ya completó sus datos bancarios
+      const latestProfile = await UserService.getUserProfile(request.userId);
+
+      const result = await PollaService.linkUserToParticipant(
+        pollaId,
+        request.participantId,
+        {
+          uid: request.userId,
+          email: request.userEmail,
+          name: request.userName,
+          phone: latestProfile?.phone || request.userPhone || "",
+          bankDetails: latestProfile?.bankDetails || request.userBankDetails || ""
+        },
+        request.memberIndex,
+        linkAllMatching
+      );
+
+      const reqRef = doc(db, POLLAS_COLLECTION, pollaId, LINK_REQUESTS_SUBCOLLECTION, request.userId);
+      await updateDoc(reqRef, {
+        status: 'approved',
+        resolvedAt: Date.now(),
+        resolvedBy: approverUid
+      });
+
+      return result;
+    } catch (error) {
+      console.error("Error aprobando solicitud de vinculación:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Rechaza una solicitud de vinculación (Admin)
+   */
+  rejectLinkRequest: async (
+    pollaId: string,
+    requesterUid: string,
+    approverUid: string
+  ): Promise<void> => {
+    try {
+      const reqRef = doc(db, POLLAS_COLLECTION, pollaId, LINK_REQUESTS_SUBCOLLECTION, requesterUid);
+      await updateDoc(reqRef, {
+        status: 'rejected',
+        resolvedAt: Date.now(),
+        resolvedBy: approverUid
+      });
+    } catch (error) {
+      console.error("Error rechazando solicitud de vinculación:", error);
+      throw error;
+    }
   },
 
   /**
@@ -232,6 +583,7 @@ export const PollaService = {
       )?.trim().toLowerCase() || "";
 
       const linkedTurns: number[] = [];
+      const cleanEmail = (user.email || "").trim().toLowerCase();
 
       // 2. Mapear y asignar a este turno y a todos los que tengan el mismo nombre
       const updatedParticipants = participants.map(p => {
@@ -244,13 +596,14 @@ export const PollaService = {
 
             if (isMatch) {
               if (!linkedTurns.includes(p.turnNumber)) linkedTurns.push(p.turnNumber);
-              return {
+              const resolvedBank = m.bankDetails || user.bankDetails || "";
+              return stripUndefined({
                 ...m,
                 userId: user.uid,
-                userEmail: user.email,
+                userEmail: cleanEmail,
                 phone: m.phone || user.phone || "",
-                bankDetails: m.bankDetails || user.bankDetails
-              };
+                ...(resolvedBank ? { bankDetails: resolvedBank } : {})
+              });
             }
             return m;
           });
@@ -262,17 +615,18 @@ export const PollaService = {
 
           if (isMatch) {
             if (!linkedTurns.includes(p.turnNumber)) linkedTurns.push(p.turnNumber);
-            const updatedMember = {
+            const resolvedBank = firstMember.bankDetails || user.bankDetails || "";
+            const updatedMember = stripUndefined({
               ...firstMember,
               userId: user.uid,
-              userEmail: user.email,
+              userEmail: cleanEmail,
               phone: firstMember.phone || user.phone || "",
-              bankDetails: firstMember.bankDetails || user.bankDetails
-            };
+              ...(resolvedBank ? { bankDetails: resolvedBank } : {})
+            });
             return {
               ...p,
               userId: user.uid,
-              userEmail: user.email,
+              userEmail: cleanEmail,
               members: [updatedMember, ...p.members.slice(1)]
             };
           }
@@ -282,11 +636,11 @@ export const PollaService = {
 
       const participantUserIds = extractParticipantUserIds(updatedParticipants);
 
-      await updateDoc(pollaRef, {
+      await updateDoc(pollaRef, stripUndefined({
         participants: updatedParticipants,
         participantUserIds: participantUserIds,
         updatedAt: Timestamp.now()
-      });
+      }));
 
       return { linkedTurns: linkedTurns.sort((a, b) => a - b) };
     } catch (error) {
@@ -343,10 +697,10 @@ export const PollaService = {
         }
       });
 
-      await updateDoc(pollaRef, {
+      await updateDoc(pollaRef, stripUndefined({
         participants: updatedParticipants,
         updatedAt: Timestamp.now()
-      });
+      }));
     } catch (error) {
       console.error("Error enviando comprobante:", error);
       throw error;
@@ -422,10 +776,10 @@ export const PollaService = {
         }
       });
 
-      await updateDoc(pollaRef, {
+      await updateDoc(pollaRef, stripUndefined({
         participants: updatedParticipants,
         updatedAt: Timestamp.now()
-      });
+      }));
     } catch (error) {
       console.error("Error aprobando comprobante:", error);
       throw error;
@@ -493,10 +847,10 @@ export const PollaService = {
         }
       });
 
-      await updateDoc(pollaRef, {
+      await updateDoc(pollaRef, stripUndefined({
         participants: updatedParticipants,
         updatedAt: Timestamp.now()
-      });
+      }));
     } catch (error) {
       console.error("Error rechazando comprobante:", error);
       throw error;
@@ -520,6 +874,38 @@ export const PollaService = {
  * Servicio para Perfiles de Usuario (Datos Bancarios, Teléfono, FCM)
  */
 export const UserService = {
+  /**
+   * Asegura que el perfil básico del usuario exista en Firestore al iniciar sesión,
+   * para que pueda ser encontrado por email al asignar turnos o agregar administradores.
+   */
+  ensureUserProfile: async (user: { uid: string; email?: string | null; displayName?: string | null }): Promise<void> => {
+    try {
+      const userRef = doc(db, USERS_COLLECTION, user.uid);
+      const cleanEmail = (user.email || "").trim().toLowerCase();
+      const snap = await getDoc(userRef);
+
+      if (!snap.exists()) {
+        await setDoc(userRef, {
+          uid: user.uid,
+          displayName: user.displayName || "Usuario",
+          email: cleanEmail,
+          updatedAt: Date.now()
+        }, { merge: true });
+      } else {
+        const existing = snap.data() as Partial<UserProfile>;
+        if (cleanEmail && existing.email !== cleanEmail) {
+          await setDoc(userRef, {
+            uid: user.uid,
+            email: cleanEmail,
+            updatedAt: Date.now()
+          }, { merge: true });
+        }
+      }
+    } catch (error) {
+      console.error("Error asegurando perfil de usuario:", error);
+    }
+  },
+
   getUserProfile: async (uid: string): Promise<UserProfile | null> => {
     try {
       const userRef = doc(db, USERS_COLLECTION, uid);
@@ -537,10 +923,12 @@ export const UserService = {
   saveUserProfile: async (profile: Partial<UserProfile> & { uid: string }): Promise<void> => {
     try {
       const userRef = doc(db, USERS_COLLECTION, profile.uid);
-      await setDoc(userRef, {
+      const payload = stripUndefined({
         ...profile,
+        ...(profile.email !== undefined ? { email: profile.email.trim().toLowerCase() } : {}),
         updatedAt: Date.now()
-      }, { merge: true });
+      });
+      await setDoc(userRef, payload, { merge: true });
     } catch (error) {
       console.error("Error guardando perfil de usuario:", error);
       throw error;
@@ -559,15 +947,24 @@ export const UserService = {
   },
 
   /**
-   * Busca un usuario por su correo electrónico
+   * Busca un usuario por su correo electrónico (insensible a mayúsculas)
    */
   findUserByEmail: async (email: string): Promise<UserProfile | null> => {
     try {
-      const cleanEmail = email.trim().toLowerCase();
+      const trimmed = email.trim();
+      const cleanEmail = trimmed.toLowerCase();
       const q = query(collection(db, USERS_COLLECTION), where("email", "==", cleanEmail));
       const snap = await getDocs(q);
       if (!snap.empty) {
         return snap.docs[0].data() as UserProfile;
+      }
+      // Fallback para correos guardados con mayúsculas previamente
+      if (trimmed !== cleanEmail) {
+        const qExact = query(collection(db, USERS_COLLECTION), where("email", "==", trimmed));
+        const snapExact = await getDocs(qExact);
+        if (!snapExact.empty) {
+          return snapExact.docs[0].data() as UserProfile;
+        }
       }
       return null;
     } catch (error) {

@@ -23,7 +23,7 @@ import LoginView from "@/components/LoginView";
 import { auth, onAuthStateChanged, loginWithGoogle, User } from "@/firebase";
 import { calculateCurrentTurnFromDate } from "@/utils/helpers";
 import { signOut } from "firebase/auth";
-import { PollaService } from "@/services/firestore";
+import { PollaService, UserService, isUserAdminOfPolla } from "@/services/firestore";
 
 const App = () => {
   // === ESTADO ===
@@ -43,11 +43,14 @@ const App = () => {
       return;
     }
 
-    // Escuchar cambios de Auth
+    // Escuchar cambios de Auth y asegurar perfil de usuario en Firestore
     const unsubscribe = onAuthStateChanged(auth, (currentUser: User | null) => {
       console.log("Auth State Changed. User:", currentUser?.uid);
       setUser(currentUser);
       setIsInitializing(false);
+      if (currentUser) {
+        UserService.ensureUserProfile(currentUser);
+      }
     });
 
     return () => unsubscribe();
@@ -86,7 +89,7 @@ const App = () => {
 
   // === CÁLCULOS ===
   const activeGroup = useMemo(() => allGroups.find(g => g.id === activeGroupId), [allGroups, activeGroupId]);
-  const isAdmin = useMemo(() => Boolean(activeGroup && user && activeGroup.adminId === user.uid), [activeGroup, user]);
+  const isAdmin = useMemo(() => isUserAdminOfPolla(activeGroup, user?.uid), [activeGroup, user]);
 
   // Flag derivado: ¿el turno actual está 100% pagado?
   const isCurrentTurnFullyPaid = useMemo(() => {
@@ -137,7 +140,10 @@ const App = () => {
   const handleCreateGroup = async (settings: AppSettings) => {
     if (!user) return;
     try {
-      const newId = await PollaService.createPolla(user.uid, settings.groupName);
+      const newId = await PollaService.createPolla(user.uid, settings.groupName, {
+        email: user.email,
+        displayName: user.displayName
+      });
       await PollaService.updateSettings(newId, settings);
       setActiveGroupId(newId);
     } catch (e) {
@@ -332,6 +338,8 @@ const App = () => {
       )}
       {view === 2 && isAdmin && (
         <SettingsView 
+          group={activeGroup}
+          currentUser={user}
           settings={activeGroup.settings} 
           onUpdate={updateActiveGroupSettings} 
           onGoBack={() => { setActiveGroupId(null); setView(0); }} 

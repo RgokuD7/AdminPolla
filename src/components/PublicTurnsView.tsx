@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { doc, getDoc } from 'firebase/firestore';
+import { doc, onSnapshot } from 'firebase/firestore';
 import { db, auth, onAuthStateChanged, loginWithGoogle, User } from '@/firebase';
-import { PollaGroup, Participant, UserProfile } from '@/types';
+import { PollaGroup, UserProfile, LinkRequest } from '@/types';
 import { calculatePaymentDate, formatDateReadable, getParticipantName, formatCurrency } from '@/utils/helpers';
 import { 
   Box, 
@@ -31,14 +31,16 @@ import {
   LightMode as LightModeIcon,
   SettingsBrightness as AutoModeIcon,
   Celebration as CelebrationIcon,
-  CheckCircle as CheckCircleIcon,
   Link as LinkIcon,
   ArrowForward as ArrowForwardIcon,
-  Person as PersonIcon
+  HourglassEmpty as PendingIcon,
+  Cancel as CancelIcon
 } from '@mui/icons-material';
 import { useThemeMode } from '@/theme/ThemeContext';
 import { AppFooter } from './AppFooter';
-import { PollaService, UserService } from '@/services/firestore';
+import { PollaService, UserService, isUserAdminOfPolla } from '@/services/firestore';
+
+const SLOT_SEPARATOR = "::";
 
 const PublicTurnsView = () => {
   const { id } = useParams<{ id: string }>();
@@ -51,58 +53,86 @@ const PublicTurnsView = () => {
   // Estado de Autenticación & P2P Onboarding
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [myLinkRequest, setMyLinkRequest] = useState<LinkRequest | null>(null);
   const [showGuestModal, setShowGuestModal] = useState(false);
   const [linkDialogOpen, setLinkDialogOpen] = useState(false);
   const [selectedSlot, setSelectedSlot] = useState<{ participantId: string; memberIndex?: number } | null>(null);
   const [isLinking, setIsLinking] = useState(false);
-  const [feedback, setFeedback] = useState("");
+  const [isCancelingRequest, setIsCancelingRequest] = useState(false);
+  const [feedback, setFeedback] = useState<{ message: string; severity: 'success' | 'error' | 'info' }>({
+    message: "",
+    severity: "success"
+  });
 
-  // Escuchar estado de sesión
+  // Escuchar estado de sesión y asegurar perfil de usuario en Firestore
   useEffect(() => {
     if (!auth) return;
     const unsubscribe = onAuthStateChanged(auth, async (user: User | null) => {
       setAuthUser(user);
       if (user) {
         setShowGuestModal(false);
+        await UserService.ensureUserProfile(user);
         const profile = await UserService.getUserProfile(user.uid);
         setUserProfile(profile);
+      } else {
+        setUserProfile(null);
+        setMyLinkRequest(null);
       }
     });
     return () => unsubscribe();
   }, []);
 
-  const fetchGroup = async () => {
-    if (!id) return;
-    try {
-      const docRef = doc(db, "pollas", id);
-      const docSnap = await getDoc(docRef);
-
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-        const rawParticipants = data.participants || [];
-        const groupData: PollaGroup = {
-          id: docSnap.id,
-          createdAt: data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now(),
-          adminId: data.userId || data.adminId,
-          participantUserIds: data.participantUserIds || [],
-          settings: data.settings,
-          participants: rawParticipants
-        };
-        setGroup(groupData);
-      } else {
-        setError("No encontramos este grupo. Verifica el enlace compartido.");
-      }
-    } catch (err) {
-      console.error(err);
-      setError("Error cargando el grupo. Puede que sea privado o el enlace esté mal.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
+  // Suscripción en tiempo real a la polla pública
   useEffect(() => {
-    fetchGroup();
+    if (!id) return;
+    setLoading(true);
+    const docRef = doc(db, "pollas", id);
+    const unsubscribe = onSnapshot(
+      docRef,
+      (docSnap) => {
+        if (docSnap.exists()) {
+          const data = docSnap.data();
+          const adminId = data.adminId || data.userId;
+          const rawAdminIds: string[] = Array.isArray(data.adminIds) ? data.adminIds : [];
+          const groupData: PollaGroup = {
+            id: docSnap.id,
+            createdAt: data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now(),
+            adminId,
+            adminIds: Array.from(new Set([...(adminId ? [adminId] : []), ...rawAdminIds])),
+            admins: Array.isArray(data.admins) ? data.admins : [],
+            participantUserIds: Array.isArray(data.participantUserIds) ? data.participantUserIds : [],
+            settings: data.settings,
+            participants: data.participants || []
+          };
+          setGroup(groupData);
+          setError("");
+        } else {
+          setGroup(null);
+          setError("No encontramos este grupo. Verifica el enlace compartido.");
+        }
+        setLoading(false);
+      },
+      (err) => {
+        console.error("Error escuchando polla pública:", err);
+        setError("Error cargando el grupo. Puede que sea privado o el enlace esté mal.");
+        setLoading(false);
+      }
+    );
+
+    return () => unsubscribe();
   }, [id]);
+
+  // Suscripción en tiempo real a la solicitud de vinculación del usuario actual
+  useEffect(() => {
+    if (!id || !authUser) {
+      setMyLinkRequest(null);
+      return;
+    }
+    const unsubscribe = PollaService.subscribeToMyLinkRequest(id, authUser.uid, (req) => {
+      setMyLinkRequest(req);
+    });
+    return () => unsubscribe();
+  }, [id, authUser]);
 
   // Mostrar modal de invitación a espectadores no logueados tras cargar
   useEffect(() => {
@@ -134,6 +164,8 @@ const PublicTurnsView = () => {
     }
   };
 
+  const isPollaAdmin = isUserAdminOfPolla(group, authUser?.uid);
+
   // Determinar si el usuario logueado ya está vinculado en esta polla
   const isUserLinked = Boolean(
     authUser && group && (
@@ -145,38 +177,83 @@ const PublicTurnsView = () => {
     )
   );
 
-  // Vincular usuario al turno seleccionado
+  // Solicitar vinculación (o vincular directamente si ya es admin de esta polla)
   const handleConfirmLink = async () => {
     if (!group || !authUser || !selectedSlot) return;
 
     setIsLinking(true);
     try {
-      const result = await PollaService.linkUserToParticipant(
-        group.id,
-        selectedSlot.participantId,
-        {
-          uid: authUser.uid,
-          email: authUser.email || "",
-          name: authUser.displayName || "",
-          phone: userProfile?.phone || "",
-          bankDetails: userProfile?.bankDetails
-        },
-        selectedSlot.memberIndex,
-        true
-      );
+      if (isPollaAdmin) {
+        const result = await PollaService.linkUserToParticipant(
+          group.id,
+          selectedSlot.participantId,
+          {
+            uid: authUser.uid,
+            email: authUser.email || "",
+            name: authUser.displayName || "",
+            phone: userProfile?.phone || "",
+            bankDetails: userProfile?.bankDetails || ""
+          },
+          selectedSlot.memberIndex,
+          true
+        );
 
-      if (result.linkedTurns.length > 1) {
-        setFeedback(`¡Vinculado con éxito a todos tus turnos (#${result.linkedTurns.join(', #')})!`);
+        if (result.linkedTurns.length > 1) {
+          setFeedback({
+            message: `¡Vinculado con éxito a todos tus turnos (#${result.linkedTurns.join(', #')})!`,
+            severity: 'success'
+          });
+        } else {
+          setFeedback({
+            message: `¡Te has vinculado exitosamente al Turno #${result.linkedTurns[0] || ''}!`,
+            severity: 'success'
+          });
+        }
       } else {
-        setFeedback(`¡Te has vinculado exitosamente al Turno #${result.linkedTurns[0] || ''}!`);
+        const createdReq = await PollaService.requestLinkToParticipant(
+          group.id,
+          selectedSlot.participantId,
+          {
+            uid: authUser.uid,
+            email: authUser.email || "",
+            name: userProfile?.displayName || authUser.displayName || "",
+            photoUrl: authUser.photoURL || undefined,
+            phone: userProfile?.phone || "",
+            bankDetails: userProfile?.bankDetails || ""
+          },
+          selectedSlot.memberIndex
+        );
+
+        setFeedback({
+          message: `¡Solicitud enviada! El administrador deberá confirmar que eres ${createdReq.targetName}.`,
+          severity: 'success'
+        });
       }
+
       setLinkDialogOpen(false);
-      await fetchGroup();
+      setSelectedSlot(null);
     } catch (err) {
       console.error("Error vinculando cuenta:", err);
-      setFeedback("Error al vincular tu cuenta. Intenta nuevamente.");
+      setFeedback({
+        message: "No pudimos enviar tu solicitud de vinculación. Intenta nuevamente.",
+        severity: 'error'
+      });
     } finally {
       setIsLinking(false);
+    }
+  };
+
+  const handleCancelRequest = async () => {
+    if (!group || !authUser) return;
+    setIsCancelingRequest(true);
+    try {
+      await PollaService.cancelLinkRequest(group.id, authUser.uid);
+      setFeedback({ message: "Solicitud de vinculación cancelada.", severity: 'info' });
+    } catch (err) {
+      console.error("Error cancelando solicitud:", err);
+      setFeedback({ message: "No se pudo cancelar la solicitud.", severity: 'error' });
+    } finally {
+      setIsCancelingRequest(false);
     }
   };
 
@@ -234,7 +311,7 @@ const PublicTurnsView = () => {
               sx={{
                 fontSize: '0.75rem',
                 fontWeight: 700,
-                minHeight: 36,
+                minHeight: 40,
                 borderRadius: 2,
                 borderColor: 'divider',
                 color: 'text.primary'
@@ -251,7 +328,7 @@ const PublicTurnsView = () => {
               sx={{
                 fontSize: '0.75rem',
                 fontWeight: 700,
-                minHeight: 36,
+                minHeight: 40,
                 borderRadius: 2,
                 px: 1.5
               }}
@@ -268,8 +345,8 @@ const PublicTurnsView = () => {
               bgcolor: 'surface.muted',
               border: 1,
               borderColor: 'divider',
-              width: 36,
-              height: 36,
+              width: 40,
+              height: 40,
               borderRadius: 2
             }}
           >
@@ -308,7 +385,7 @@ const PublicTurnsView = () => {
                 ✅ Tu cuenta está vinculada a esta polla
               </Typography>
               <Typography variant="caption" color="text.secondary">
-                Puedes ver tus estados de pago y datos bancarios desde tu panel.
+                Puedes ver tus estados de pago y subir comprobantes desde tu panel.
               </Typography>
             </Box>
             <Button
@@ -317,10 +394,84 @@ const PublicTurnsView = () => {
               size="small"
               onClick={() => navigate('/')}
               endIcon={<ArrowForwardIcon fontSize="small" />}
-              sx={{ fontWeight: 700, borderRadius: 2, minHeight: 38, whiteSpace: 'nowrap' }}
+              sx={{ fontWeight: 700, borderRadius: 2, minHeight: 44, whiteSpace: 'nowrap' }}
             >
               Ir al Panel
             </Button>
+          </Paper>
+        ) : authUser && myLinkRequest?.status === 'pending' ? (
+          <Paper 
+            sx={{ 
+              p: 2, 
+              mb: 2.5, 
+              borderRadius: 2.5, 
+              bgcolor: 'surface.pending', 
+              border: 1, 
+              borderColor: 'warning.main'
+            }}
+            elevation={0}
+          >
+            <Stack spacing={1.25}>
+              <Stack direction="row" spacing={1} alignItems="center">
+                <PendingIcon sx={{ color: 'warning.main', fontSize: 20 }} />
+                <Typography variant="body2" sx={{ fontWeight: 800, color: 'text.primary' }}>
+                  Solicitud de vinculación enviada
+                </Typography>
+              </Stack>
+              <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.8rem', lineHeight: 1.4 }}>
+                Solicitaste vincularte como <b>{myLinkRequest.targetName}</b> (Turno #{myLinkRequest.turnNumber}
+                {myLinkRequest.relatedTurns && myLinkRequest.relatedTurns.length > 1
+                  ? ` y #${myLinkRequest.relatedTurns.filter(t => t !== myLinkRequest.turnNumber).join(', #')}`
+                  : ''}).
+                El administrador revisará y confirmará tu cuenta pronto.
+              </Typography>
+              <Box>
+                <Button
+                  size="small"
+                  variant="outlined"
+                  color="inherit"
+                  disabled={isCancelingRequest}
+                  startIcon={<CancelIcon fontSize="small" />}
+                  onClick={handleCancelRequest}
+                  sx={{ fontWeight: 700, borderRadius: 1.5, minHeight: 40, borderColor: 'divider', bgcolor: 'background.paper' }}
+                >
+                  {isCancelingRequest ? "Cancelando..." : "Cancelar solicitud"}
+                </Button>
+              </Box>
+            </Stack>
+          </Paper>
+        ) : authUser && myLinkRequest?.status === 'rejected' ? (
+          <Paper 
+            sx={{ 
+              p: 2, 
+              mb: 2.5, 
+              borderRadius: 2.5, 
+              bgcolor: 'surface.overdue', 
+              border: 1, 
+              borderColor: 'error.main'
+            }}
+            elevation={0}
+          >
+            <Stack spacing={1.25}>
+              <Typography variant="body2" sx={{ fontWeight: 800, color: 'error.main' }}>
+                ❌ Tu solicitud anterior no fue confirmada
+              </Typography>
+              <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.8rem' }}>
+                El administrador rechazó la solicitud para <b>{myLinkRequest.targetName}</b>. Si elegiste otro turno por error, puedes volver a intentarlo.
+              </Typography>
+              <Box>
+                <Button
+                  variant="contained"
+                  color="secondary"
+                  size="small"
+                  startIcon={<LinkIcon fontSize="small" />}
+                  onClick={() => setLinkDialogOpen(true)}
+                  sx={{ fontWeight: 700, borderRadius: 2, minHeight: 44 }}
+                >
+                  Solicitar otro Turno
+                </Button>
+              </Box>
+            </Stack>
           </Paper>
         ) : authUser && !isUserLinked ? (
           <Paper 
@@ -334,16 +485,19 @@ const PublicTurnsView = () => {
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              gap: 1.5
+              gap: 1.5,
+              flexWrap: 'wrap'
             }}
             elevation={0}
           >
-            <Box>
+            <Box sx={{ flex: 1, minWidth: 180 }}>
               <Typography variant="body2" sx={{ fontWeight: 800, color: 'text.primary' }}>
                 👋 ¿Eres participante de este grupo?
               </Typography>
               <Typography variant="caption" color="text.secondary">
-                Vincula tu cuenta a tu número de turno para seguir tus pagos.
+                {isPollaAdmin
+                  ? "Vincula tu cuenta a tu número de turno para seguir tus pagos."
+                  : "Pide vincularte a tu turno; el administrador confirmará que eres tú."}
               </Typography>
             </Box>
             <Button
@@ -352,9 +506,9 @@ const PublicTurnsView = () => {
               size="small"
               startIcon={<LinkIcon fontSize="small" />}
               onClick={() => setLinkDialogOpen(true)}
-              sx={{ fontWeight: 700, borderRadius: 2, minHeight: 40, whiteSpace: 'nowrap' }}
+              sx={{ fontWeight: 700, borderRadius: 2, minHeight: 44, whiteSpace: 'nowrap' }}
             >
-              Vincular mi Turno
+              {isPollaAdmin ? "Vincular mi Turno" : "Solicitar Vinculación"}
             </Button>
           </Paper>
         ) : null}
@@ -568,7 +722,7 @@ const PublicTurnsView = () => {
         </DialogTitle>
         <DialogContent>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2, fontSize: '0.88rem' }}>
-            Inicia sesión o crea tu cuenta gratis para vincularte a tu número de turno, ver datos de transferencia y registrar tus pagos fácilmente.
+            Inicia sesión o crea tu cuenta gratis para solicitar vincularte a tu turno, ver datos de transferencia y registrar tus pagos fácilmente.
           </Typography>
           <Box sx={{ bgcolor: 'surface.muted', p: 1.5, borderRadius: 2, border: 1, borderColor: 'divider' }}>
             <Typography variant="caption" sx={{ fontWeight: 700, color: 'text.primary', display: 'block', mb: 0.5 }}>
@@ -581,7 +735,7 @@ const PublicTurnsView = () => {
               • Copia los datos bancarios del beneficiario en 1 toque.
             </Typography>
             <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-              • Tus compañeros recibirán tus datos bancarios cuando sea tu turno.
+              • Sube tus comprobantes directo para que el admin los confirme.
             </Typography>
           </Box>
         </DialogContent>
@@ -591,7 +745,7 @@ const PublicTurnsView = () => {
             color="secondary"
             fullWidth
             onClick={handleLoginFromModal}
-            sx={{ fontWeight: 800, minHeight: 46, borderRadius: 2 }}
+            sx={{ fontWeight: 800, minHeight: 48, borderRadius: 2 }}
           >
             Iniciar sesión con Google
           </Button>
@@ -599,17 +753,17 @@ const PublicTurnsView = () => {
             color="inherit"
             fullWidth
             onClick={handleDismissGuestModal}
-            sx={{ fontWeight: 700, minHeight: 40, color: 'text.secondary' }}
+            sx={{ fontWeight: 700, minHeight: 44, color: 'text.secondary' }}
           >
             Solo quiero ver el calendario
           </Button>
         </DialogActions>
       </Dialog>
 
-      {/* ─── Diálogo para Seleccionar Turno y Vincular ─── */}
+      {/* ─── Diálogo para Seleccionar Turno y Solicitar Vinculación ─── */}
       <Dialog
         open={linkDialogOpen}
-        onClose={() => setLinkDialogOpen(false)}
+        onClose={() => !isLinking && setLinkDialogOpen(false)}
         fullWidth
         maxWidth="xs"
         PaperProps={{
@@ -622,18 +776,20 @@ const PublicTurnsView = () => {
       >
         <DialogTitle sx={{ fontWeight: 900, pb: 1, display: 'flex', alignItems: 'center', gap: 1 }}>
           <LinkIcon sx={{ color: 'secondary.main' }} />
-          Vincular mi Turno
+          {isPollaAdmin ? "Vincular mi Turno" : "Solicitar Vinculación"}
         </DialogTitle>
         <DialogContent>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 2, fontSize: '0.85rem' }}>
-            Selecciona cuál de los siguientes turnos te corresponde en esta polla:
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5, fontSize: '0.85rem' }}>
+            {isPollaAdmin
+              ? "Selecciona cuál de los siguientes turnos te corresponde en esta polla:"
+              : "Selecciona tu nombre en la lista. Enviaremos un aviso al administrador para que confirme tu cuenta."}
           </Typography>
 
           <RadioGroup
-            value={selectedSlot ? `${selectedSlot.participantId}_${selectedSlot.memberIndex ?? 'single'}` : ""}
+            value={selectedSlot ? `${selectedSlot.participantId}${SLOT_SEPARATOR}${selectedSlot.memberIndex ?? 'single'}` : ""}
             onChange={(e) => {
               const val = e.target.value;
-              const [pid, mIdx] = val.split('_');
+              const [pid, mIdx] = val.split(SLOT_SEPARATOR);
               setSelectedSlot({
                 participantId: pid,
                 memberIndex: mIdx === 'single' ? undefined : Number(mIdx)
@@ -644,14 +800,14 @@ const PublicTurnsView = () => {
               {sortedParticipants.map((p) => {
                 if (p.type === 'shared') {
                   return (
-                    <Box key={p.id} sx={{ p: 1, bgcolor: 'surface.muted', borderRadius: 2, border: 1, borderColor: 'divider' }}>
+                    <Box key={p.id} sx={{ p: 1.25, bgcolor: 'surface.muted', borderRadius: 2, border: 1, borderColor: 'divider' }}>
                       <Typography variant="caption" sx={{ fontWeight: 800, color: 'text.secondary', display: 'block', mb: 0.5 }}>
                         Turno #{p.turnNumber} (Compartido)
                       </Typography>
                       {p.members.map((m, idx) => (
                         <FormControlLabel
                           key={idx}
-                          value={`${p.id}_${idx}`}
+                          value={`${p.id}${SLOT_SEPARATOR}${idx}`}
                           control={<Radio size="small" color="secondary" />}
                           label={
                             <Typography variant="body2" sx={{ fontWeight: 700, fontSize: '0.88rem' }}>
@@ -677,7 +833,7 @@ const PublicTurnsView = () => {
                     }}
                   >
                     <FormControlLabel
-                      value={`${p.id}_single`}
+                      value={`${p.id}${SLOT_SEPARATOR}single`}
                       control={<Radio size="small" color="secondary" />}
                       label={
                         <Box>
@@ -700,7 +856,7 @@ const PublicTurnsView = () => {
           </RadioGroup>
         </DialogContent>
         <DialogActions sx={{ p: 2, pt: 0.5 }}>
-          <Button onClick={() => setLinkDialogOpen(false)} color="inherit" sx={{ fontWeight: 700, minHeight: 44 }}>
+          <Button onClick={() => setLinkDialogOpen(false)} disabled={isLinking} color="inherit" sx={{ fontWeight: 700, minHeight: 48 }}>
             Cancelar
           </Button>
           <Button
@@ -708,22 +864,26 @@ const PublicTurnsView = () => {
             color="secondary"
             disabled={!selectedSlot || isLinking}
             onClick={handleConfirmLink}
-            sx={{ fontWeight: 800, minHeight: 44, px: 2.5, borderRadius: 2 }}
+            sx={{ fontWeight: 800, minHeight: 48, px: 2.5, borderRadius: 2 }}
           >
-            {isLinking ? "Vinculando..." : "Confirmar Vinculación"}
+            {isLinking
+              ? "Enviando..."
+              : isPollaAdmin
+                ? "Confirmar Vinculación"
+                : "Enviar Solicitud"}
           </Button>
         </DialogActions>
       </Dialog>
 
       {/* Snackbar feedback */}
       <Snackbar
-        open={!!feedback}
-        autoHideDuration={3000}
-        onClose={() => setFeedback("")}
+        open={!!feedback.message}
+        autoHideDuration={4000}
+        onClose={() => setFeedback(prev => ({ ...prev, message: "" }))}
         anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
       >
-        <Alert severity="success" sx={{ borderRadius: 2, fontWeight: 700 }}>
-          {feedback}
+        <Alert severity={feedback.severity} sx={{ borderRadius: 2, fontWeight: 700 }}>
+          {feedback.message}
         </Alert>
       </Snackbar>
     </Box>

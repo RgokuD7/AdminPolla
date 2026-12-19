@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   Typography,
   Container,
@@ -46,7 +46,9 @@ import {
   CheckCircle as CheckCircleIcon,
   HourglassEmpty as PendingIcon,
   OpenInNew as OpenInNewIcon,
-  CloudUpload as UploadIcon
+  CloudUpload as UploadIcon,
+  PersonAdd as PersonAddIcon,
+  AdminPanelSettings as AdminIcon
 } from "@mui/icons-material";
 import { AppSettings, Frequency, PollaGroup } from "@/types";
 import { formatCurrency, getCollectedAmount, getParticipantName, calculateCurrentTurnFromDate } from "@/utils/helpers";
@@ -55,6 +57,7 @@ import { AppFooter } from "./AppFooter";
 import { UserProfileDialog } from "./UserProfileDialog";
 import { UploadReceiptDialog } from "./UploadReceiptDialog";
 import { User } from "@/firebase";
+import { PollaService } from "@/services/firestore";
 
 interface ListViewProps {
   groups: PollaGroup[];
@@ -85,6 +88,27 @@ const ListView: React.FC<ListViewProps> = ({
   const [profileOpen, setProfileOpen] = useState(false);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState("");
+  const [pendingLinksByGroup, setPendingLinksByGroup] = useState<Record<string, number>>({});
+
+  // Escuchar solicitudes de vinculación pendientes en las pollas que administra
+  const groupIdsKey = groups.map(g => g.id).sort().join(",");
+  useEffect(() => {
+    if (!groups.length) {
+      setPendingLinksByGroup({});
+      return;
+    }
+    const unsubs = groups.map(g =>
+      PollaService.subscribeToPendingLinkRequests(g.id, (reqs) => {
+        setPendingLinksByGroup(prev => {
+          if (prev[g.id] === reqs.length) return prev;
+          return { ...prev, [g.id]: reqs.length };
+        });
+      })
+    );
+    return () => {
+      unsubs.forEach(u => u());
+    };
+  }, [groupIdsKey]);
   const [uploadModal, setUploadModal] = useState<{
     open: boolean;
     pollaId: string;
@@ -304,6 +328,8 @@ const ListView: React.FC<ListViewProps> = ({
               const stats = getCollectedAmount(group.participants, currentTurn, group.settings.quotaAmount);
               const recipient = group.participants.find(p => p.turnNumber === currentTurn);
               const isCompleted = stats.progress >= 100;
+              const isOwner = !currentUser || group.adminId === currentUser.uid;
+              const pendingLinksCount = pendingLinksByGroup[group.id] || 0;
 
               return (
                 <Paper 
@@ -315,7 +341,7 @@ const ListView: React.FC<ListViewProps> = ({
                     transition: 'all 0.15s ease', 
                     borderRadius: 2.5,
                     border: 1,
-                    borderColor: isCompleted ? 'secondary.main' : 'divider',
+                    borderColor: pendingLinksCount > 0 ? 'secondary.main' : isCompleted ? 'secondary.main' : 'divider',
                     bgcolor: 'background.paper',
                     boxShadow: 'none',
                     '&:hover': { 
@@ -327,27 +353,72 @@ const ListView: React.FC<ListViewProps> = ({
                 >
                   {/* Cabecera de la Tarjeta */}
                   <Stack direction="row" justifyContent="space-between" alignItems="flex-start" sx={{ mb: 1.5 }}>
-                    <Box sx={{ pr: 1.5 }}>
-                      <Typography variant="subtitle1" sx={{ fontWeight: 800, lineHeight: 1.2, color: 'text.primary', fontSize: '0.98rem' }}>
-                        {group.settings.groupName}
-                      </Typography>
+                    <Box sx={{ pr: 1.5, minWidth: 0, flex: 1 }}>
+                      <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap">
+                        <Typography variant="subtitle1" sx={{ fontWeight: 800, lineHeight: 1.2, color: 'text.primary', fontSize: '0.98rem' }}>
+                          {group.settings.groupName}
+                        </Typography>
+                        {!isOwner && (
+                          <Chip
+                            icon={<AdminIcon sx={{ fontSize: '12px !important' }} />}
+                            label="Co-admin"
+                            size="small"
+                            sx={{
+                              height: 20,
+                              fontSize: '0.62rem',
+                              fontWeight: 800,
+                              bgcolor: 'surface.paid',
+                              color: 'secondary.main',
+                              borderRadius: 1,
+                              '& .MuiChip-icon': { color: 'secondary.main' }
+                            }}
+                          />
+                        )}
+                      </Stack>
                       <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 0.5, mt: 0.25 }}>
                         <GroupsIcon sx={{ fontSize: 14 }} /> {group.participants.length} integrantes
                       </Typography>
                     </Box>
-                    <IconButton 
-                      size="small" 
-                      onClick={(e) => { e.stopPropagation(); setDeleteId(group.id); }} 
-                      sx={{ 
-                        color: 'text.secondary', 
-                        '&:hover': { color: 'error.main', bgcolor: 'surface.overdue' },
-                        width: 36,
-                        height: 36
+                    {isOwner && (
+                      <IconButton 
+                        size="small" 
+                        onClick={(e) => { e.stopPropagation(); setDeleteId(group.id); }} 
+                        sx={{ 
+                          color: 'text.secondary', 
+                          '&:hover': { color: 'error.main', bgcolor: 'surface.overdue' },
+                          width: 44,
+                          height: 44
+                        }}
+                      >
+                        <DeleteIcon fontSize="small" />
+                      </IconButton>
+                    )}
+                  </Stack>
+
+                  {/* Aviso de Solicitudes de Vinculación Pendientes */}
+                  {pendingLinksCount > 0 && (
+                    <Box
+                      sx={{
+                        mb: 1.5,
+                        px: 1.25,
+                        py: 0.75,
+                        borderRadius: 1.5,
+                        bgcolor: 'surface.paid',
+                        border: 1,
+                        borderColor: 'secondary.main',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 0.75
                       }}
                     >
-                      <DeleteIcon fontSize="small" />
-                    </IconButton>
-                  </Stack>
+                      <PersonAddIcon sx={{ fontSize: 16, color: 'secondary.main' }} />
+                      <Typography variant="caption" sx={{ fontWeight: 800, color: 'secondary.main', fontSize: '0.74rem' }}>
+                        {pendingLinksCount === 1
+                          ? "1 solicitud de vinculación por confirmar"
+                          : `${pendingLinksCount} solicitudes de vinculación por confirmar`}
+                      </Typography>
+                    </Box>
+                  )}
 
                   {/* Info Financiera y Beneficiario */}
                   <Stack spacing={1.5}>

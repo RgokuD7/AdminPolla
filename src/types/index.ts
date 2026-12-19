@@ -2,6 +2,8 @@ export type Frequency = 'biweekly' | 'monthly';
 
 export type PaymentState = 'pending' | 'in_review' | 'confirmed' | 'rejected';
 
+export type LinkRequestStatus = 'pending' | 'approved' | 'rejected';
+
 export interface PaymentReceipt {
   status: PaymentState;
   receiptUrl?: string; // URL en Firebase Storage o base64
@@ -18,7 +20,7 @@ export interface PaymentStatus {
 export interface Member {
   name: string;
   phone: string;
-  bankDetails?: string; // Datos de transferencia (Banco, Tipo Cta, Numero)
+  bankDetails?: string; // Datos de transferencia (texto libre pegado desde el banco)
   userId?: string; // UID de Firebase Auth si el usuario está registrado
   userEmail?: string; // Email para vincular automáticamente
   paymentHistory: PaymentStatus; // Historial individual para miembros compartidos
@@ -58,12 +60,40 @@ export interface AppSettings {
   isLocked: boolean;
 }
 
+export interface PollaAdminInfo {
+  uid: string;
+  email: string;
+  displayName: string;
+  addedAt?: number;
+}
+
+export interface LinkRequest {
+  id: string; // UID del solicitante
+  userId: string;
+  userEmail: string;
+  userName: string;
+  userPhotoUrl?: string;
+  userPhone?: string;
+  userBankDetails?: string;
+  participantId: string;
+  memberIndex?: number;
+  targetName: string;
+  turnNumber: number;
+  relatedTurns?: number[];
+  status: LinkRequestStatus;
+  createdAt: number;
+  resolvedAt?: number;
+  resolvedBy?: string;
+}
+
 export interface PollaGroup { 
   id: string; 
   settings: AppSettings; 
   participants: Participant[]; 
   createdAt: number; 
-  adminId?: string;
+  adminId?: string; // Creador / propietario principal
+  adminIds?: string[]; // Todos los UIDs con permisos de administración (incluye adminId)
+  admins?: PollaAdminInfo[]; // Metadata de administradores adicionales / principales
   participantUserIds?: string[]; // Array de UIDs de participantes para queries indexadas
 }
 
@@ -72,7 +102,7 @@ export interface UserProfile {
   displayName: string;
   email: string;
   phone?: string;
-  bankDetails?: string; // Datos de transferencia: Banco, Tipo Cuenta, Número, RUT
+  bankDetails?: string; // Datos de transferencia: texto libre pegado del banco
   fcmToken?: string; // Token para Notificaciones Push
   updatedAt?: number;
 }
