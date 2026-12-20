@@ -66,6 +66,7 @@ interface DashboardViewProps {
   onBatchTogglePayment?: (updates: { pid: string, memberIndex?: number }[]) => void;
   isAdmin?: boolean;
   currentUserId?: string;
+  currentUserEmail?: string;
 }
 
 const DashboardView: React.FC<DashboardViewProps> = ({ 
@@ -75,7 +76,8 @@ const DashboardView: React.FC<DashboardViewProps> = ({
   onTogglePayment, 
   onBatchTogglePayment,
   isAdmin = true,
-  currentUserId
+  currentUserId,
+  currentUserEmail
 }) => {
   const [snackbar, setSnackbar] = useState<{ open: boolean, message: string, pid: string, memberIndex?: number }>({ 
     open: false, 
@@ -173,15 +175,24 @@ const DashboardView: React.FC<DashboardViewProps> = ({
     return list;
   }, [participants, settings.currentTurn]);
 
-  // Participante del usuario actual (Soporte Multi-Turno: consolida todos sus números)
+  // Helper para saber si un slot pertenece al usuario actual (por UID o por correo vinculado)
+  const isMyAccount = useCallback((uid?: string, email?: string) => {
+    if (currentUserId && uid && uid === currentUserId) return true;
+    const cleanCurrent = (currentUserEmail || "").trim().toLowerCase();
+    const cleanTarget = (email || "").trim().toLowerCase();
+    if (cleanCurrent && cleanTarget && cleanCurrent === cleanTarget) return true;
+    return false;
+  }, [currentUserId, currentUserEmail]);
+
+  // Participante del usuario actual (Soporte Multi-Turno: funciona tanto para participantes como para admins/co-admins con número)
   const myParticipantInfo = useMemo(() => {
-    if (!currentUserId) return null;
+    if (!currentUserId && !currentUserEmail) return null;
     const mySlots: { participant: Participant; memberIndex?: number; isPaid: boolean; receipt?: PaymentReceipt; quota: number }[] = [];
 
     participants.forEach(part => {
       if (part.type === 'shared') {
         part.members.forEach((m, idx) => {
-          if (m.userId === currentUserId) {
+          if (isMyAccount(m.userId, m.userEmail)) {
             mySlots.push({
               participant: part,
               memberIndex: idx,
@@ -191,7 +202,7 @@ const DashboardView: React.FC<DashboardViewProps> = ({
             });
           }
         });
-      } else if (part.userId === currentUserId || part.members[0]?.userId === currentUserId) {
+      } else if (isMyAccount(part.userId, part.userEmail) || isMyAccount(part.members[0]?.userId, part.members[0]?.userEmail)) {
         mySlots.push({
           participant: part,
           memberIndex: undefined,
@@ -227,7 +238,7 @@ const DashboardView: React.FC<DashboardViewProps> = ({
       quota: totalQuota,
       isRecipient: turnNumbers.includes(settings.currentTurn)
     };
-  }, [participants, currentUserId, settings.currentTurn, settings.quotaAmount]);
+  }, [participants, currentUserId, currentUserEmail, isMyAccount, settings.currentTurn, settings.quotaAmount]);
 
   const handleApproveReceipt = async () => {
     if (!reviewModal.item) return;
@@ -891,8 +902,8 @@ ${pendingListFormatted ? `\n⚠️ *Regularizar a la brevedad.*` : ""}
           </Paper>
         )}
 
-        {/* ─── Card de Cuota Personal para Participante (No Admin) ─── */}
-        {!isAdmin && myParticipantInfo && !myParticipantInfo.isRecipient && (
+        {/* ─── Card de Cuota Personal (Participante, Co-Admin o Admin con número vinculado) ─── */}
+        {myParticipantInfo && (
           <Paper
             sx={{
               p: 2,
@@ -904,7 +915,23 @@ ${pendingListFormatted ? `\n⚠️ *Regularizar a la brevedad.*` : ""}
             }}
           >
             <Stack spacing={1.5}>
-              <Stack direction="row" justifyContent="space-between" alignItems="center">
+              {myParticipantInfo.isRecipient && (
+                <Chip
+                  icon={<CelebrationIcon sx={{ fontSize: '15px !important' }} />}
+                  label="¡Este turno te toca recibir a ti!"
+                  size="small"
+                  sx={{
+                    alignSelf: 'flex-start',
+                    bgcolor: 'surface.paid',
+                    color: 'secondary.main',
+                    fontWeight: 800,
+                    borderRadius: 1.5,
+                    '& .MuiChip-icon': { color: 'secondary.main' }
+                  }}
+                />
+              )}
+
+              <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
                 <Box>
                   <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, fontSize: '0.68rem' }}>
                     {myParticipantInfo.turnNumbers.length > 1
@@ -946,6 +973,12 @@ ${pendingListFormatted ? `\n⚠️ *Regularizar a la brevedad.*` : ""}
                 )}
               </Stack>
 
+              {myParticipantInfo.receipt?.status === 'rejected' && myParticipantInfo.receipt.rejectionReason && (
+                <Typography variant="caption" color="error.main" sx={{ fontWeight: 700, fontSize: '0.78rem' }}>
+                  Motivo: {myParticipantInfo.receipt.rejectionReason}
+                </Typography>
+              )}
+
               {!myParticipantInfo.isPaid && (
                 <Button
                   variant="contained"
@@ -953,9 +986,25 @@ ${pendingListFormatted ? `\n⚠️ *Regularizar a la brevedad.*` : ""}
                   fullWidth
                   startIcon={<UploadIcon />}
                   onClick={() => setUploadModalOpen(true)}
-                  sx={{ fontWeight: 800, minHeight: 44, borderRadius: 2 }}
+                  sx={{ fontWeight: 800, minHeight: 48, borderRadius: 2 }}
                 >
-                  {myParticipantInfo.receipt?.status === 'rejected' ? "Subir nuevo comprobante" : "Adjuntar Comprobante de Pago"}
+                  {myParticipantInfo.receipt?.status === 'rejected'
+                    ? "Subir nuevo comprobante"
+                    : myParticipantInfo.receipt?.status === 'in_review'
+                      ? "Reemplazar comprobante"
+                      : "Adjuntar Comprobante de Pago"}
+                </Button>
+              )}
+
+              {myParticipantInfo.receipt?.receiptUrl && (
+                <Button
+                  size="small"
+                  variant="text"
+                  color="secondary"
+                  onClick={() => window.open(myParticipantInfo.receipt!.receiptUrl, '_blank')}
+                  sx={{ fontWeight: 700, fontSize: '0.78rem', alignSelf: 'flex-end', py: 0.25 }}
+                >
+                  Ver comprobante enviado
                 </Button>
               )}
             </Stack>
@@ -1047,19 +1096,35 @@ ${pendingListFormatted ? `\n⚠️ *Regularizar a la brevedad.*` : ""}
 
                     {/* Nombre y detalles */}
                     <Box sx={{ flex: 1, minWidth: 0 }}>
-                      <Typography 
-                        variant="subtitle1" 
-                        sx={{ 
-                          fontWeight: 700, 
-                          lineHeight: 1.2,
-                          whiteSpace: 'nowrap',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          fontSize: '0.9rem'
-                        }}
-                      >
-                        {p.members[0].name}
-                      </Typography>
+                      <Stack direction="row" spacing={0.75} alignItems="center">
+                        <Typography 
+                          variant="subtitle1" 
+                          sx={{ 
+                            fontWeight: 700, 
+                            lineHeight: 1.2,
+                            whiteSpace: 'nowrap',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            fontSize: '0.9rem'
+                          }}
+                        >
+                          {p.members[0].name}
+                        </Typography>
+                        {(isMyAccount(p.userId, p.userEmail) || isMyAccount(p.members[0]?.userId, p.members[0]?.userEmail)) && (
+                          <Chip
+                            label="TÚ"
+                            size="small"
+                            sx={{
+                              height: 18,
+                              fontSize: '0.6rem',
+                              fontWeight: 900,
+                              bgcolor: 'secondary.main',
+                              color: '#FFFFFF',
+                              borderRadius: 1
+                            }}
+                          />
+                        )}
+                      </Stack>
                       <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.72rem', mt: 0.2, display: 'block' }}>
                         Turno #{p.turnNumber} • Cuota: {formatCurrency(settings.quotaAmount)} {isRecipient ? '• 👑 Beneficiario' : ''}
                       </Typography>
@@ -1256,19 +1321,35 @@ ${pendingListFormatted ? `\n⚠️ *Regularizar a la brevedad.*` : ""}
                               }}
                             >
                               <Box sx={{ minWidth: 0, pr: 1 }}>
-                                <Typography 
-                                  variant="body2" 
-                                  sx={{ 
-                                    fontWeight: 700, 
-                                    color: 'text.primary', 
-                                    fontSize: '0.85rem',
-                                    whiteSpace: 'nowrap',
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis'
-                                  }}
-                                >
-                                  {m.name}
-                                </Typography>
+                                <Stack direction="row" spacing={0.5} alignItems="center">
+                                  <Typography 
+                                    variant="body2" 
+                                    sx={{ 
+                                      fontWeight: 700, 
+                                      color: 'text.primary', 
+                                      fontSize: '0.85rem',
+                                      whiteSpace: 'nowrap',
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis'
+                                    }}
+                                  >
+                                    {m.name}
+                                  </Typography>
+                                  {isMyAccount(m.userId, m.userEmail) && (
+                                    <Chip
+                                      label="TÚ"
+                                      size="small"
+                                      sx={{
+                                        height: 16,
+                                        fontSize: '0.58rem',
+                                        fontWeight: 900,
+                                        bgcolor: 'secondary.main',
+                                        color: '#FFFFFF',
+                                        borderRadius: 1
+                                      }}
+                                    />
+                                  )}
+                                </Stack>
                                 <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.68rem' }}>
                                   Cuota 1/2: {formatCurrency(halfQuota)}
                                 </Typography>
@@ -1497,8 +1578,8 @@ ${pendingListFormatted ? `\n⚠️ *Regularizar a la brevedad.*` : ""}
         />
       )}
 
-      {/* ─── Modal de Subida de Comprobante (Participante) ─── */}
-      {!isAdmin && myParticipantInfo && uploadModalOpen && (
+      {/* ─── Modal de Subida de Comprobante (Participante / Admin con número) ─── */}
+      {myParticipantInfo && uploadModalOpen && (
         <UploadReceiptDialog
           open={uploadModalOpen}
           onClose={() => setUploadModalOpen(false)}

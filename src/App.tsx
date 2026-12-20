@@ -302,6 +302,7 @@ const App = () => {
           onBatchTogglePayment={handleBatchTogglePayment}
           isAdmin={isAdmin}
           currentUserId={user?.uid}
+          currentUserEmail={user?.email || undefined}
         />
       )}
       {view === 1 && (
