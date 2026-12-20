@@ -63,11 +63,11 @@ const App = () => {
       const unsubscribeAdmin = PollaService.subscribeToUserPollas(user.uid, (fetchedAdmin) => {
         setAdminGroups(fetchedAdmin);
         setIsLoadingGroups(false);
-      });
+      }, user.email);
 
       const unsubscribeParticipant = PollaService.subscribeToParticipantPollas(user.uid, (fetchedParticipant) => {
         setParticipantGroups(fetchedParticipant);
-      });
+      }, user.email);
 
       return () => {
         unsubscribeAdmin();
@@ -89,7 +89,7 @@ const App = () => {
 
   // === CÁLCULOS ===
   const activeGroup = useMemo(() => allGroups.find(g => g.id === activeGroupId), [allGroups, activeGroupId]);
-  const isAdmin = useMemo(() => isUserAdminOfPolla(activeGroup, user?.uid), [activeGroup, user]);
+  const isAdmin = useMemo(() => isUserAdminOfPolla(activeGroup, user?.uid, user?.email), [activeGroup, user]);
 
   // Flag derivado: ¿el turno actual está 100% pagado?
   const isCurrentTurnFullyPaid = useMemo(() => {

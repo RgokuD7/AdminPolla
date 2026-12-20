@@ -148,16 +148,32 @@ const SettingsView: React.FC<SettingsViewProps> = ({ group, currentUser, setting
   // Lista combinada de administradores actuales (propietario primero)
   const adminList = React.useMemo<PollaAdminInfo[]>(() => {
     const map = new Map<string, PollaAdminInfo>();
+    const knownEmails = new Set<string>();
+
     if (ownerFallbackInfo) {
       map.set(ownerFallbackInfo.uid, ownerFallbackInfo);
+      if (ownerFallbackInfo.email) knownEmails.add(ownerFallbackInfo.email.toLowerCase());
     }
-    (group.admins || []).forEach(a => map.set(a.uid, a));
+    (group.admins || []).forEach(a => {
+      map.set(a.uid, a);
+      if (a.email) knownEmails.add(a.email.toLowerCase());
+    });
     (group.adminIds || []).forEach(uid => {
       if (!map.has(uid)) {
         map.set(uid, {
           uid,
           displayName: uid === group.adminId ? "Creador de la polla" : "Administrador",
           email: ""
+        });
+      }
+    });
+    (group.adminEmails || []).forEach(email => {
+      const clean = (email || "").trim().toLowerCase();
+      if (clean && !knownEmails.has(clean)) {
+        map.set(`email:${clean}`, {
+          uid: `email:${clean}`,
+          displayName: clean.split("@")[0] || clean,
+          email: clean
         });
       }
     });
@@ -168,7 +184,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({ group, currentUser, setting
       return (a.addedAt || 0) - (b.addedAt || 0);
     });
     return arr;
-  }, [group.adminId, group.adminIds, group.admins, ownerFallbackInfo]);
+  }, [group.adminId, group.adminIds, group.adminEmails, group.admins, ownerFallbackInfo]);
 
   // Participantes ya vinculados con cuenta Google que aún no son admins (para agregar en 1 toque)
   const linkedNonAdminParticipants = React.useMemo(() => {
@@ -176,60 +192,82 @@ const SettingsView: React.FC<SettingsViewProps> = ({ group, currentUser, setting
       ...(group.adminId ? [group.adminId] : []),
       ...(group.adminIds || [])
     ]);
+    const adminEmailSet = new Set(
+      (group.adminEmails || []).map(e => (e || "").trim().toLowerCase()).filter(Boolean)
+    );
     const candidates = new Map<string, { uid: string; email: string; displayName: string }>();
 
     (group.participants || []).forEach(p => {
-      if (p.userId && !adminUidSet.has(p.userId)) {
+      const pEmail = (p.userEmail || "").trim().toLowerCase();
+      if (p.userId && !adminUidSet.has(p.userId) && (!pEmail || !adminEmailSet.has(pEmail))) {
         candidates.set(p.userId, {
           uid: p.userId,
-          email: p.userEmail || "",
-          displayName: p.members?.[0]?.name || p.userEmail || "Integrante"
+          email: pEmail,
+          displayName: p.members?.[0]?.name || pEmail || "Integrante"
         });
       }
       (p.members || []).forEach(m => {
-        if (m.userId && !adminUidSet.has(m.userId) && !candidates.has(m.userId)) {
+        const mEmail = (m.userEmail || "").trim().toLowerCase();
+        if (m.userId && !adminUidSet.has(m.userId) && (!mEmail || !adminEmailSet.has(mEmail)) && !candidates.has(m.userId)) {
           candidates.set(m.userId, {
             uid: m.userId,
-            email: m.userEmail || "",
-            displayName: m.name || m.userEmail || "Integrante"
+            email: mEmail,
+            displayName: m.name || mEmail || "Integrante"
           });
         }
       });
     });
 
     return Array.from(candidates.values());
-  }, [group.participants, group.adminId, group.adminIds]);
+  }, [group.participants, group.adminId, group.adminIds, group.adminEmails]);
 
   const handleAddAdminByEmail = async () => {
     const cleanEmail = adminEmailInput.trim().toLowerCase();
     if (!cleanEmail) return;
+
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(cleanEmail)) {
+      setAdminInlineError("Ingresa un correo electrónico válido (ej: nombre@gmail.com).");
+      return;
+    }
+
     setIsAddingAdmin(true);
     setAdminInlineError("");
 
     try {
-      const profile = await UserService.findUserByEmail(cleanEmail);
-      if (!profile) {
-        setAdminInlineError("No encontramos una cuenta con ese correo. Pídele que inicie sesión en AdminPolla primero.");
+      const alreadyByEmail =
+        (group.adminEmails || []).some(e => e.trim().toLowerCase() === cleanEmail) ||
+        adminList.some(a => (a.email || "").trim().toLowerCase() === cleanEmail);
+
+      if (alreadyByEmail) {
+        setAdminInlineError("Este correo ya es administrador de esta polla.");
         return;
       }
 
-      const alreadyAdmin = group.adminId === profile.uid || (group.adminIds || []).includes(profile.uid);
-      if (alreadyAdmin) {
-        setAdminInlineError("Este usuario ya es administrador de esta polla.");
-        return;
+      // Buscar perfil en Firestore si ya tiene; si aún no lo tiene, agregarlo directo por correo
+      const profile = await UserService.findUserByEmail(cleanEmail);
+
+      if (profile) {
+        const alreadyByUid = group.adminId === profile.uid || (group.adminIds || []).includes(profile.uid);
+        if (alreadyByUid) {
+          setAdminInlineError("Este usuario ya es administrador de esta polla.");
+          return;
+        }
       }
 
       await PollaService.addAdmin(group.id, {
-        uid: profile.uid,
-        email: profile.email || cleanEmail,
-        displayName: profile.displayName || cleanEmail,
+        uid: profile?.uid,
+        email: profile?.email || cleanEmail,
+        displayName: profile?.displayName || cleanEmail.split("@")[0],
         addedAt: Date.now()
       });
 
       setAdminEmailInput("");
       setSnackbar({
         open: true,
-        message: `${profile.displayName || profile.email} ahora es administrador`,
+        message: profile?.displayName
+          ? `${profile.displayName} ahora es administrador`
+          : `${cleanEmail} agregado como administrador`,
         severity: "success"
       });
     } catch (err) {
@@ -272,7 +310,10 @@ const SettingsView: React.FC<SettingsViewProps> = ({ group, currentUser, setting
     if (!adminToRemove) return;
     setIsRemovingAdmin(true);
     try {
-      await PollaService.removeAdmin(group.id, adminToRemove.uid);
+      await PollaService.removeAdmin(group.id, {
+        uid: adminToRemove.uid,
+        email: adminToRemove.email
+      });
       setSnackbar({
         open: true,
         message: `Se quitaron permisos de admin a ${adminToRemove.displayName}`,

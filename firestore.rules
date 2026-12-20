@@ -12,6 +12,7 @@ service cloud.firestore {
     //   - adminId: string (required on create, 1..128 chars, immutable) - Primary owner UID
     //   - userId: string (optional legacy field, 1..128 chars, immutable) - Legacy owner UID
     //   - adminIds: list<string> (optional on legacy docs, max 50) - All admin UIDs (must include owner when written)
+    //   - adminEmails: list<string> (optional on legacy docs, max 50) - Lowercased co-admin emails for email-based access
     //   - admins: list<map> (optional on legacy docs, max 50) - Admin metadata ({uid, email, displayName, addedAt?})
     //   - participantUserIds: list<string> (optional on legacy docs, max 200) - Linked participant UIDs
     //   - settings: map (required) - AppSettings:
@@ -65,6 +66,15 @@ service cloud.firestore {
 
     function isAuthenticated() {
       return request.auth != null;
+    }
+
+    function hasVerifiedEmail() {
+      return isAuthenticated() &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.auth.token.email != '' &&
+        'email_verified' in request.auth.token &&
+        request.auth.token.email_verified == true;
     }
 
     function isOwner(userId) {
@@ -141,6 +151,10 @@ service cloud.firestore {
         isAuthenticated() &&
         data.get('adminIds', []) is list &&
         request.auth.uid in data.get('adminIds', [])
+      ) || (
+        hasVerifiedEmail() &&
+        data.get('adminEmails', []) is list &&
+        request.auth.token.email.lower() in data.get('adminEmails', [])
       );
     }
 
@@ -185,7 +199,7 @@ service cloud.firestore {
 
     function isValidPolla(data) {
       return data.keys().hasOnly([
-          'adminId', 'userId', 'adminIds', 'admins', 'participantUserIds',
+          'adminId', 'userId', 'adminIds', 'adminEmails', 'admins', 'participantUserIds',
           'settings', 'participants', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasAll(['settings', 'participants']) &&
@@ -194,6 +208,7 @@ service cloud.firestore {
         (!('adminId' in data) || isValidUid(data.adminId)) &&
         (!('userId' in data) || isValidUid(data.userId)) &&
         (!('adminIds' in data) || isValidList(data.adminIds, 50)) &&
+        (!('adminEmails' in data) || isValidList(data.adminEmails, 50)) &&
         (!('admins' in data) || isValidList(data.admins, 50)) &&
         (!('participantUserIds' in data) || isValidList(data.participantUserIds, 200)) &&
         isValidPollaSettings(data.settings) &&
@@ -279,11 +294,13 @@ service cloud.firestore {
       //   - where("adminId", "==", uid)
       //   - where("userId", "==", uid)
       //   - where("adminIds", "array-contains", uid)
+      //   - where("adminEmails", "array-contains", cleanEmail)
       //   - where("participantUserIds", "array-contains", uid)
       allow list: if isAuthenticated() && (
         resource.data.adminId == request.auth.uid ||
         resource.data.userId == request.auth.uid ||
         request.auth.uid in resource.data.adminIds ||
+        (hasVerifiedEmail() && request.auth.token.email.lower() in resource.data.adminEmails) ||
         request.auth.uid in resource.data.participantUserIds
       );
 

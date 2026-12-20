@@ -93,6 +93,7 @@ export interface PollaGroup {
   createdAt: number; 
   adminId?: string; // Creador / propietario principal
   adminIds?: string[]; // Todos los UIDs con permisos de administración (incluye adminId)
+  adminEmails?: string[]; // Correos (minúsculas) con permisos de co-admin (funciona incluso antes de su primer ingreso)
   admins?: PollaAdminInfo[]; // Metadata de administradores adicionales / principales
   participantUserIds?: string[]; // Array de UIDs de participantes para queries indexadas
 }

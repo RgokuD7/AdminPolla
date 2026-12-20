@@ -44,12 +44,22 @@ export const stripUndefined = <T>(value: T): T => {
 };
 
 /**
- * Determina si un usuario (por UID) tiene permisos de administrador sobre una polla
+ * Determina si un usuario (por UID o correo verificado) tiene permisos de administrador sobre una polla
  */
-export const isUserAdminOfPolla = (polla: PollaGroup | undefined | null, uid: string | undefined | null): boolean => {
-  if (!polla || !uid) return false;
-  if (polla.adminId === uid) return true;
-  if (Array.isArray(polla.adminIds) && polla.adminIds.includes(uid)) return true;
+export const isUserAdminOfPolla = (
+  polla: PollaGroup | undefined | null,
+  uid: string | undefined | null,
+  email?: string | null
+): boolean => {
+  if (!polla) return false;
+  if (uid) {
+    if (polla.adminId === uid) return true;
+    if (Array.isArray(polla.adminIds) && polla.adminIds.includes(uid)) return true;
+  }
+  const cleanEmail = (email || "").trim().toLowerCase();
+  if (cleanEmail && Array.isArray(polla.adminEmails) && polla.adminEmails.includes(cleanEmail)) {
+    return true;
+  }
   return false;
 };
 
@@ -77,11 +87,15 @@ const mapDocToPolla = (id: string, data: Record<string, any>): PollaGroup => {
     ...(adminId ? [adminId] : []),
     ...rawAdminIds
   ]));
+  const adminEmails: string[] = Array.isArray(data.adminEmails)
+    ? data.adminEmails.map((e: string) => (e || "").trim().toLowerCase()).filter(Boolean)
+    : [];
 
   return {
     id,
     adminId,
     adminIds: mergedAdminIds,
+    adminEmails,
     admins: Array.isArray(data.admins) ? (data.admins as PollaAdminInfo[]) : [],
     participantUserIds: Array.isArray(data.participantUserIds) ? data.participantUserIds : [],
     settings: data.settings as AppSettings,
@@ -114,10 +128,11 @@ export const PollaService = {
       isLocked: false,
     };
 
+    const ownerEmail = (ownerInfo?.email || "").trim().toLowerCase();
     const admins: PollaAdminInfo[] = [
       {
         uid: userId,
-        email: (ownerInfo?.email || "").trim().toLowerCase(),
+        email: ownerEmail,
         displayName: ownerInfo?.displayName || "Administrador",
         addedAt: Date.now()
       }
@@ -126,6 +141,7 @@ export const PollaService = {
     const newPollaData = {
       adminId: userId,
       adminIds: [userId],
+      adminEmails: ownerEmail ? [ownerEmail] : [],
       admins,
       participantUserIds: [] as string[],
       settings: defaultSettings,
@@ -204,9 +220,12 @@ export const PollaService = {
   },
 
   /**
-   * Agrega un co-administrador a la Polla
+   * Agrega un co-administrador a la Polla (funciona por UID si existe perfil o directamente por correo)
    */
-  addAdmin: async (pollaId: string, newAdmin: PollaAdminInfo): Promise<void> => {
+  addAdmin: async (
+    pollaId: string,
+    newAdmin: { uid?: string; email: string; displayName?: string; addedAt?: number }
+  ): Promise<void> => {
     try {
       const pollaRef = doc(db, POLLAS_COLLECTION, pollaId);
       const snap = await getDoc(pollaRef);
@@ -215,26 +234,40 @@ export const PollaService = {
       const data = snap.data();
       const ownerId: string | undefined = data.adminId || data.userId;
       const existingAdminIds: string[] = Array.isArray(data.adminIds) ? data.adminIds : [];
+      const existingAdminEmails: string[] = Array.isArray(data.adminEmails) ? data.adminEmails : [];
       const existingAdmins: PollaAdminInfo[] = Array.isArray(data.admins) ? data.admins : [];
+
+      const cleanEmail = (newAdmin.email || "").trim().toLowerCase();
+      const realUid = newAdmin.uid && !newAdmin.uid.startsWith("email:") ? newAdmin.uid : "";
 
       const nextAdminIds = Array.from(new Set([
         ...(ownerId ? [ownerId] : []),
         ...existingAdminIds,
-        newAdmin.uid
+        ...(realUid ? [realUid] : [])
+      ]));
+
+      const nextAdminEmails = Array.from(new Set([
+        ...existingAdminEmails.map(e => (e || "").trim().toLowerCase()).filter(Boolean),
+        ...(cleanEmail ? [cleanEmail] : [])
       ]));
 
       const cleanNewAdmin: PollaAdminInfo = {
-        uid: newAdmin.uid,
-        email: (newAdmin.email || "").trim().toLowerCase(),
-        displayName: newAdmin.displayName || newAdmin.email || "Administrador",
+        uid: realUid || `email:${cleanEmail}`,
+        email: cleanEmail,
+        displayName: (newAdmin.displayName || "").trim() || (cleanEmail ? cleanEmail.split("@")[0] : "Administrador"),
         addedAt: newAdmin.addedAt || Date.now()
       };
 
-      const filteredAdmins = existingAdmins.filter(a => a.uid !== newAdmin.uid);
+      const filteredAdmins = existingAdmins.filter(a => {
+        const sameUid = realUid && a.uid === realUid;
+        const sameEmail = cleanEmail && (a.email || "").trim().toLowerCase() === cleanEmail;
+        return !sameUid && !sameEmail;
+      });
       const nextAdmins = [...filteredAdmins, cleanNewAdmin];
 
       await updateDoc(pollaRef, stripUndefined({
         adminIds: nextAdminIds,
+        adminEmails: nextAdminEmails,
         admins: nextAdmins,
         updatedAt: Timestamp.now()
       }));
@@ -245,31 +278,55 @@ export const PollaService = {
   },
 
   /**
-   * Elimina un co-administrador de la Polla (nunca permite remover al creador principal)
+   * Elimina un co-administrador de la Polla por UID o correo (nunca permite remover al creador principal)
    */
-  removeAdmin: async (pollaId: string, targetUid: string): Promise<void> => {
+  removeAdmin: async (
+    pollaId: string,
+    target: { uid?: string; email?: string } | string
+  ): Promise<void> => {
     try {
+      const targetUid = typeof target === "string" ? target : (target.uid || "");
+      const targetEmail = typeof target === "string" ? "" : (target.email || "").trim().toLowerCase();
+
       const pollaRef = doc(db, POLLAS_COLLECTION, pollaId);
       const snap = await getDoc(pollaRef);
       if (!snap.exists()) throw new Error("Polla no encontrada");
 
       const data = snap.data();
       const ownerId: string | undefined = data.adminId || data.userId;
-      if (ownerId && targetUid === ownerId) {
+      if (ownerId && targetUid && targetUid === ownerId) {
         throw new Error("No se puede eliminar al creador principal de la polla.");
       }
 
       const existingAdminIds: string[] = Array.isArray(data.adminIds) ? data.adminIds : [];
+      const existingAdminEmails: string[] = Array.isArray(data.adminEmails) ? data.adminEmails : [];
       const existingAdmins: PollaAdminInfo[] = Array.isArray(data.admins) ? data.admins : [];
+
+      const matchedEntry = existingAdmins.find(a =>
+        (targetUid && a.uid === targetUid) ||
+        (targetEmail && (a.email || "").trim().toLowerCase() === targetEmail)
+      );
+      const emailToRemove = targetEmail || (matchedEntry?.email || "").trim().toLowerCase();
+      const uidToRemove = targetUid || (matchedEntry?.uid && !matchedEntry.uid.startsWith("email:") ? matchedEntry.uid : "");
 
       const nextAdminIds = Array.from(new Set([
         ...(ownerId ? [ownerId] : []),
-        ...existingAdminIds.filter(uid => uid !== targetUid)
+        ...existingAdminIds.filter(uid => uid !== uidToRemove)
       ]));
-      const nextAdmins = existingAdmins.filter(a => a.uid !== targetUid);
+
+      const nextAdminEmails = existingAdminEmails
+        .map(e => (e || "").trim().toLowerCase())
+        .filter(e => e && e !== emailToRemove);
+
+      const nextAdmins = existingAdmins.filter(a => {
+        const sameUid = uidToRemove && a.uid === uidToRemove;
+        const sameEmail = emailToRemove && (a.email || "").trim().toLowerCase() === emailToRemove;
+        return !sameUid && !sameEmail;
+      });
 
       await updateDoc(pollaRef, stripUndefined({
         adminIds: nextAdminIds,
+        adminEmails: nextAdminEmails,
         admins: nextAdmins,
         updatedAt: Timestamp.now()
       }));
@@ -295,16 +352,22 @@ export const PollaService = {
   },
 
   /**
-   * Suscribe a las Pollas que un usuario ADMINISTRA (creador adminId == userId O co-admin en adminIds)
+   * Suscribe a las Pollas que un usuario ADMINISTRA (creador adminId == userId, co-admin en adminIds, o por correo en adminEmails)
    */
-  subscribeToUserPollas: (userId: string, callback: (pollas: PollaGroup[]) => void) => {
+  subscribeToUserPollas: (
+    userId: string,
+    callback: (pollas: PollaGroup[]) => void,
+    userEmail?: string | null
+  ) => {
     const ownerMap = new Map<string, PollaGroup>();
     const coAdminMap = new Map<string, PollaGroup>();
+    const coAdminEmailMap = new Map<string, PollaGroup>();
 
     const emitMerged = () => {
       const merged = new Map<string, PollaGroup>();
       ownerMap.forEach((v, k) => merged.set(k, v));
       coAdminMap.forEach((v, k) => merged.set(k, v));
+      coAdminEmailMap.forEach((v, k) => merged.set(k, v));
       const list = Array.from(merged.values()).sort((a, b) => b.createdAt - a.createdAt);
       callback(list);
     };
@@ -334,16 +397,40 @@ export const PollaService = {
       emitMerged();
     });
 
+    const cleanEmail = (userEmail || "").trim().toLowerCase();
+    let unsubCoAdminEmail: (() => void) | null = null;
+    if (cleanEmail) {
+      const qCoAdminEmail = query(
+        collection(db, POLLAS_COLLECTION),
+        where("adminEmails", "array-contains", cleanEmail)
+      );
+      unsubCoAdminEmail = onSnapshot(qCoAdminEmail, (snapshot) => {
+        coAdminEmailMap.clear();
+        snapshot.forEach((d) => {
+          coAdminEmailMap.set(d.id, mapDocToPolla(d.id, d.data()));
+        });
+        emitMerged();
+      }, (error) => {
+        console.error("Error suscribiendo pollas co-admin por correo:", error);
+        emitMerged();
+      });
+    }
+
     return () => {
       unsubOwner();
       unsubCoAdmin();
+      if (unsubCoAdminEmail) unsubCoAdminEmail();
     };
   },
 
   /**
    * Suscribe a las Pollas donde el usuario PARTICIPA (y no administra)
    */
-  subscribeToParticipantPollas: (userId: string, callback: (pollas: PollaGroup[]) => void) => {
+  subscribeToParticipantPollas: (
+    userId: string,
+    callback: (pollas: PollaGroup[]) => void,
+    userEmail?: string | null
+  ) => {
     const q = query(collection(db, POLLAS_COLLECTION), where("participantUserIds", "array-contains", userId));
     
     return onSnapshot(q, (snapshot) => {
@@ -351,7 +438,7 @@ export const PollaService = {
       snapshot.forEach((d) => {
         const polla = mapDocToPolla(d.id, d.data());
         // Evitar duplicar si también es admin o co-admin
-        if (!isUserAdminOfPolla(polla, userId)) {
+        if (!isUserAdminOfPolla(polla, userId, userEmail)) {
           pollas.push(polla);
         }
       });

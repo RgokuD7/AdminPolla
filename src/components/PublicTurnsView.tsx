@@ -94,11 +94,15 @@ const PublicTurnsView = () => {
           const data = docSnap.data();
           const adminId = data.adminId || data.userId;
           const rawAdminIds: string[] = Array.isArray(data.adminIds) ? data.adminIds : [];
+          const adminEmails: string[] = Array.isArray(data.adminEmails)
+            ? data.adminEmails.map((e: string) => (e || "").trim().toLowerCase()).filter(Boolean)
+            : [];
           const groupData: PollaGroup = {
             id: docSnap.id,
             createdAt: data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now(),
             adminId,
             adminIds: Array.from(new Set([...(adminId ? [adminId] : []), ...rawAdminIds])),
+            adminEmails,
             admins: Array.isArray(data.admins) ? data.admins : [],
             participantUserIds: Array.isArray(data.participantUserIds) ? data.participantUserIds : [],
             settings: data.settings,
@@ -164,7 +168,7 @@ const PublicTurnsView = () => {
     }
   };
 
-  const isPollaAdmin = isUserAdminOfPolla(group, authUser?.uid);
+  const isPollaAdmin = isUserAdminOfPolla(group, authUser?.uid, authUser?.email);
 
   // Determinar si el usuario logueado ya está vinculado en esta polla
   const isUserLinked = Boolean(
